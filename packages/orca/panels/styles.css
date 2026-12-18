@@ -87,6 +87,10 @@ body {
   border-bottom: 1px solid var(--cm-line);
 }
 
+.row.is-disabled {
+  opacity: 0.55;
+}
+
 .row-info {
   min-width: 0;
   flex: 1;
@@ -168,6 +172,11 @@ body {
   cursor: pointer;
 }
 
+.select-control:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
 .ghost-btn, .text-btn, .small-primary-btn {
   border: 1px solid var(--cm-line);
   background: var(--cm-bg);
@@ -239,6 +248,11 @@ body {
 
 .switch input:checked + .slider-round::before {
   transform: translateX(16px);
+}
+
+.switch input:disabled + .slider-round {
+  cursor: not-allowed;
+  opacity: 0.6;
 }
 
 /* Layout section */

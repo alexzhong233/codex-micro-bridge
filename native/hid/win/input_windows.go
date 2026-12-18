@@ -17,23 +17,23 @@ import (
 var (
 	modUser32 = syscall.NewLazyDLL("user32.dll")
 
-	procSendInput                  = modUser32.NewProc("SendInput")
-	procGetForegroundWindow        = modUser32.NewProc("GetForegroundWindow")
-	procGetWindowThreadProcessId   = modUser32.NewProc("GetWindowThreadProcessId")
-	procSetForegroundWindow        = modUser32.NewProc("SetForegroundWindow")
-	procShowWindow                 = modUser32.NewProc("ShowWindow")
-	procIsIconic                   = modUser32.NewProc("IsIconic")
-	procIsWindowVisible            = modUser32.NewProc("IsWindowVisible")
-	procEnumWindows                = modUser32.NewProc("EnumWindows")
-	procGetWindowTextW             = modUser32.NewProc("GetWindowTextW")
-	procAttachThreadInput          = modUser32.NewProc("AttachThreadInput")
-	procOpenClipboard              = modUser32.NewProc("OpenClipboard")
-	procCloseClipboard             = modUser32.NewProc("CloseClipboard")
-	procEmptyClipboard             = modUser32.NewProc("EmptyClipboard")
-	procGetClipboardData           = modUser32.NewProc("GetClipboardData")
-	procSetClipboardData           = modUser32.NewProc("SetClipboardData")
-	procOpenInputDesktop           = modUser32.NewProc("OpenInputDesktop")
-	procCloseDesktop               = modUser32.NewProc("CloseDesktop")
+	procSendInput                = modUser32.NewProc("SendInput")
+	procGetForegroundWindow      = modUser32.NewProc("GetForegroundWindow")
+	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
+	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
+	procShowWindow               = modUser32.NewProc("ShowWindow")
+	procIsIconic                 = modUser32.NewProc("IsIconic")
+	procIsWindowVisible          = modUser32.NewProc("IsWindowVisible")
+	procEnumWindows              = modUser32.NewProc("EnumWindows")
+	procGetWindowTextW           = modUser32.NewProc("GetWindowTextW")
+	procAttachThreadInput        = modUser32.NewProc("AttachThreadInput")
+	procOpenClipboard            = modUser32.NewProc("OpenClipboard")
+	procCloseClipboard           = modUser32.NewProc("CloseClipboard")
+	procEmptyClipboard           = modUser32.NewProc("EmptyClipboard")
+	procGetClipboardData         = modUser32.NewProc("GetClipboardData")
+	procSetClipboardData         = modUser32.NewProc("SetClipboardData")
+	procOpenInputDesktop         = modUser32.NewProc("OpenInputDesktop")
+	procCloseDesktop             = modUser32.NewProc("CloseDesktop")
 
 	procGlobalAlloc   = modKernel32.NewProc("GlobalAlloc")
 	procGlobalLock    = modKernel32.NewProc("GlobalLock")
@@ -41,6 +41,7 @@ var (
 	procGlobalFree    = modKernel32.NewProc("GlobalFree")
 	procOpenProcess   = modKernel32.NewProc("OpenProcess")
 	procQueryFullName = modKernel32.NewProc("QueryFullProcessImageNameW")
+	procGetExitCode   = modKernel32.NewProc("GetExitCodeProcess")
 	procGetCurrTid    = modKernel32.NewProc("GetCurrentThreadId")
 	procSnapToolhelp  = modKernel32.NewProc("CreateToolhelp32Snapshot")
 	procProc32FirstW  = modKernel32.NewProc("Process32FirstW")
@@ -64,12 +65,15 @@ const (
 	vkReturn  uint16 = 0x0D
 	vkV       uint16 = 0x56
 
-	cfUnicodeText    uintptr = 13
-	gmemMoveable     uintptr = 0x0002
-	swRestore        uintptr = 9
-	processQueryLim  uintptr = 0x1000
-	th32csSnapProc   uintptr = 0x00000002
-	desktopReadObj   uintptr = 0x0001
+	cfUnicodeText       uintptr = 13
+	gmemMoveable        uintptr = 0x0002
+	swRestore           uintptr = 9
+	processQueryLim     uintptr = 0x1000
+	processSynchronize  uintptr = 0x00100000
+	th32csSnapProc      uintptr = 0x00000002
+	desktopReadObj      uintptr = 0x0001
+	stillActive         uint32  = 259
+	codexRescanInterval         = 4 * time.Second
 )
 
 type winKeyInput struct {
@@ -274,6 +278,23 @@ func processImageNameByPID(pid uint32) string {
 	return syscall.UTF16ToString(buf[:sz])
 }
 
+func isProcessAlive(pid uint32) bool {
+	if pid == 0 {
+		return false
+	}
+	h, _, _ := procOpenProcess.Call(processQueryLim|processSynchronize, 0, uintptr(pid))
+	if h == 0 {
+		return false
+	}
+	defer syscall.CloseHandle(syscall.Handle(h))
+	var exitCode uint32
+	r, _, _ := procGetExitCode.Call(h, uintptr(unsafe.Pointer(&exitCode)))
+	if r == 0 {
+		return false
+	}
+	return exitCode == stillActive
+}
+
 func findRunningCodexPID() uint32 {
 	snap, _, _ := procSnapToolhelp.Call(th32csSnapProc, 0)
 	if snap == uintptr(syscall.InvalidHandle) || snap == 0 {
@@ -363,11 +384,15 @@ func isWorkstationLocked() bool {
 }
 
 type desktopStateTracker struct {
-	mu           sync.Mutex
-	frontApp     string
-	frontHost    string
-	screenLocked bool
-	codexPid     uint32
+	mu             sync.Mutex
+	frontApp       string
+	frontHost      string
+	screenLocked   bool
+	codexPid       uint32
+	fgHwnd         uintptr
+	fgPid          uint32
+	fgExeBase      string
+	codexCheckedAt time.Time
 }
 
 func newDesktopStateTracker() *desktopStateTracker {
@@ -388,14 +413,44 @@ func (t *desktopStateTracker) poll(emitChanges bool) {
 	if hwnd != 0 {
 		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&fgPid)))
 	}
-	exePath := processImageNameByPID(fgPid)
-	exeBase := ""
-	if exePath != "" {
-		exeBase = filepath.Base(exePath)
+
+	t.mu.Lock()
+	prevHwnd, prevPid, cachedExeBase := t.fgHwnd, t.fgPid, t.fgExeBase
+	t.mu.Unlock()
+
+	exeBase := cachedExeBase
+	if hwnd != prevHwnd || fgPid != prevPid {
+		exePath := processImageNameByPID(fgPid)
+		exeBase = ""
+		if exePath != "" {
+			exeBase = filepath.Base(exePath)
+		}
+		t.mu.Lock()
+		t.fgHwnd = hwnd
+		t.fgPid = fgPid
+		t.fgExeBase = exeBase
+		t.mu.Unlock()
 	}
+
 	host := hostTagForExeName(exeBase)
 	locked := isWorkstationLocked()
-	codexPid := findRunningCodexPID()
+
+	now := time.Now()
+	t.mu.Lock()
+	codexPid := t.codexPid
+	lastCheck := t.codexCheckedAt
+	t.mu.Unlock()
+
+	codexChecked := false
+	if codexPid != 0 {
+		codexChecked = true
+		if !isProcessAlive(codexPid) {
+			codexPid = 0
+		}
+	} else if lastCheck.IsZero() || now.Sub(lastCheck) >= codexRescanInterval {
+		codexPid = findRunningCodexPID()
+		codexChecked = true
+	}
 
 	t.mu.Lock()
 	frontChanged := exeBase != t.frontApp || host != t.frontHost
@@ -405,6 +460,9 @@ func (t *desktopStateTracker) poll(emitChanges bool) {
 	t.frontHost = host
 	t.screenLocked = locked
 	t.codexPid = codexPid
+	if codexChecked {
+		t.codexCheckedAt = now
+	}
 	t.mu.Unlock()
 
 	if !emitChanges {

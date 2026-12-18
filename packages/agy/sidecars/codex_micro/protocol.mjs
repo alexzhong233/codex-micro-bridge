@@ -1,3 +1,6 @@
+// Shared source of truth: packages/shared/protocol.mjs. Synced to
+// packages/agy/sidecars/codex_micro/protocol.mjs and packages/orca/src/device-protocol.mjs.
+// @author zhongzhaorui
 // Codex Micro & MelGeek MADE90 (Codex Mode) 0xFF00 JSON-RPC protocol helpers.
 
 export const LED_EFFECT = {
@@ -61,6 +64,19 @@ const AMBIENT_PRIORITY = {
   unassigned: -1,
 };
 
+function hasSlotTarget(slot) {
+  return Boolean(slot?.conversationId || slot?.agentId);
+}
+
+function slotTargetId(slot) {
+  return slot?.conversationId || slot?.agentId || '';
+}
+
+function ambientRank(slot) {
+  if (!hasSlotTarget(slot)) return -1;
+  return Math.max(AMBIENT_PRIORITY[slot.phase] ?? 0, slot.unread ? 1 : 0);
+}
+
 export function pickAmbientTargetSlot(slots, focusedSlotIndex = 0, mode = 'smart_all') {
   const list = Array.isArray(slots) ? slots : [];
   const fixedMatch = typeof mode === 'string' && mode.match(/^slot_([0-5])$/);
@@ -75,8 +91,8 @@ export function pickAmbientTargetSlot(slots, focusedSlotIndex = 0, mode = 'smart
   let bestRank = 0;
   for (let i = 0; i < list.length; i++) {
     const slot = list[i];
-    if (!slot?.conversationId) continue;
-    const rank = Math.max(AMBIENT_PRIORITY[slot.phase] ?? 0, slot.unread ? 1 : 0);
+    if (!hasSlotTarget(slot)) continue;
+    const rank = ambientRank(slot);
     if (rank <= 0) continue;
     if (rank > bestRank || (rank === bestRank && i === focusedSlotIndex)) {
       bestRank = rank;
@@ -84,6 +100,52 @@ export function pickAmbientTargetSlot(slots, focusedSlotIndex = 0, mode = 'smart
     }
   }
   return best || focused;
+}
+
+export function createAmbientTargetPicker({ holdMs = 1400 } = {}) {
+  let lastSlotIdx = -1;
+  let lastTargetId = '';
+  let switchedAt = 0;
+
+  return {
+    pick(slots, focusedSlotIndex = 0, mode = 'smart_all', now = Date.now()) {
+      const candidate = pickAmbientTargetSlot(slots, focusedSlotIndex, mode);
+      if (mode !== 'smart_all' || !candidate) {
+        lastSlotIdx = candidate?.slot ?? -1;
+        lastTargetId = slotTargetId(candidate);
+        switchedAt = now;
+        return { target: candidate, holdRemainingMs: 0 };
+      }
+
+      const list = Array.isArray(slots) ? slots : [];
+      const prevSlot = lastTargetId
+        ? list.find((s) => slotTargetId(s) === lastTargetId)
+        : (lastSlotIdx >= 0 ? list[lastSlotIdx] : null);
+      const prevRank = ambientRank(prevSlot);
+      const candRank = ambientRank(candidate);
+      const sameTarget = Boolean(prevSlot && slotTargetId(prevSlot) === slotTargetId(candidate) && prevSlot.slot === candidate.slot);
+
+      if (prevSlot && prevRank > 0 && !sameTarget) {
+        const isUrgentPreempt = candRank >= AMBIENT_PRIORITY.awaiting && candRank > prevRank;
+        const elapsed = now - switchedAt;
+        if (!isUrgentPreempt && elapsed < holdMs) {
+          return { target: prevSlot, holdRemainingMs: holdMs - elapsed };
+        }
+      }
+
+      if (!sameTarget || !switchedAt) {
+        lastSlotIdx = candidate.slot ?? -1;
+        lastTargetId = slotTargetId(candidate);
+        switchedAt = now;
+      }
+      return { target: candidate, holdRemainingMs: 0 };
+    },
+    reset() {
+      lastSlotIdx = -1;
+      lastTargetId = '';
+      switchedAt = 0;
+    },
+  };
 }
 
 export function buildThStatusRequest(
@@ -97,16 +159,27 @@ export function buildThStatusRequest(
   saturation = 'high',
   options = {}
 ) {
-  const { ambientTargetSlot = null, mirrorAmbientToA1 = false } = options || {};
+  const { ambientTargetSlot = null, mirrorAmbientToA1 = false, mirrorTargetSlot = null } = options || {};
   const ambientSlotIdx = Number.isInteger(ambientTargetSlot?.slot) ? ambientTargetSlot.slot : focusedSlotIndex;
+  const mirrorSlot = Number.isInteger(mirrorTargetSlot)
+    ? mirrorTargetSlot
+    : (mirrorAmbientToA1 ? 0 : -1);
+  const mirroring = Boolean(
+    ambientSync &&
+    mirrorSlot >= 0 &&
+    mirrorSlot <= 5 &&
+    hasSlotTarget(ambientTargetSlot) &&
+    ambientTargetSlot.slot !== mirrorSlot
+  );
+  const saSlotIdx = mirroring ? mirrorSlot : ambientSlotIdx;
   const master = dimmed ? 0 : Math.max(0, Math.min(1, Number(brightnessPct ?? 100) / 100));
   const params = [];
   for (let i = 0; i < 6; i++) {
     const slot = slots[i];
-    const sourceSlot = (i === 0 && ambientSync && mirrorAmbientToA1 && ambientTargetSlot?.conversationId && ambientTargetSlot.slot !== 0)
+    const sourceSlot = (i === mirrorSlot && mirroring)
       ? ambientTargetSlot
       : slot;
-    if (!sourceSlot?.conversationId) {
+    if (!hasSlotTarget(sourceSlot)) {
       params.push({
         id: i,
         c: 0,
@@ -141,7 +214,7 @@ export function buildThStatusRequest(
       e: b > 0 ? st.effect : (scaleColorByBrightness ? LED_EFFECT.SOLID : LED_EFFECT.OFF),
       s: st.speed,
       sk: 0,
-      sa: (ambientSync && i === ambientSlotIdx) ? 1 : 0,
+      sa: (ambientSync && i === saSlotIdx) ? 1 : 0,
     });
   }
   return {
@@ -172,7 +245,7 @@ export function buildRgbCfgRequest(
       },
     };
   }
-  const phase = focusedSlot?.conversationId ? (focusedSlot.phase || 'idle') : 'idle';
+  const phase = hasSlotTarget(focusedSlot) ? (focusedSlot.phase || 'idle') : 'idle';
   const st = styleForPhase(phase, saturation);
   const ambientColorRaw = ambientSync ? st.colorInt : 0xFFFFFF;
   const ambientBright = ambientSync

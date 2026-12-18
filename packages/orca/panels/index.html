@@ -235,8 +235,8 @@
 
       <div class="row">
         <div class="row-info">
-          <div class="row-title">氛围灯增强状态指示</div>
-          <div class="row-desc">开启后，MADE90 键盘氛围灯实时跟随智能体状态（思考 / 工具 / 完成）</div>
+          <div class="row-title">大灯箱 / 氛围灯状态联动</div>
+          <div class="row-desc">实时跟随智能体状态变色</div>
         </div>
         <div class="row-value">
           <label class="switch">
@@ -246,10 +246,10 @@
         </div>
       </div>
 
-      <div class="row">
+      <div id="ambient-mode-row" class="row">
         <div class="row-info">
-          <div class="row-title">大灯箱联动模式</div>
-          <div id="ambient-target-hint" class="row-desc">选择 1~6 号槽位中谁来驱动键盘大灯箱 / 氛围灯</div>
+          <div id="ambient-mode-title" class="row-title">大灯箱联动模式（MADE90）</div>
+          <div id="ambient-target-hint" class="row-desc">选择驱动大灯箱 / 氛围灯的目标</div>
         </div>
         <div class="row-value">
           <select id="ambient-mode-select" class="select-control">
@@ -265,16 +265,21 @@
         </div>
       </div>
 
-      <div class="row">
+      <div id="mirror-a1-row" class="row">
         <div class="row-info">
-          <div class="row-title">兼容 HIVE 绑定 A1（镜像同步到 1 号通道）</div>
-          <div class="row-desc">用法：先在 MelGeek HIVE 开启「增强状态指示」并绑定到 1 号（A1），再将上方联动模式设为「智能联动 1~6 号」或「跟随当前焦点」。副作用：当 2~6 号 Agent 驱动大灯箱时，键盘「1」号键帽背光会暂时跟着同步变色（面板里的 A1 槽位与 1 号键切换目标不变）；若需 1 号键灯严格对应 1 号槽位请关闭此项。</div>
+          <div class="row-title">MADE90 专属 · HIVE 大灯箱镜像通道</div>
+          <div id="mirror-a1-hint" class="row-desc">需与 HIVE 绑定槽位一致，推荐 A6 不占 A1~A5 键灯</div>
         </div>
         <div class="row-value">
-          <label class="switch">
-            <input id="mirror-a1-toggle" type="checkbox">
-            <span class="slider-round"></span>
-          </label>
+          <select id="mirror-slot-select" class="select-control">
+            <option value="-1">关闭（仅 1:1 槽位键灯）</option>
+            <option value="0">镜像到 A1（HIVE 绑定 1 号）</option>
+            <option value="1">镜像到 A2（HIVE 绑定 2 号）</option>
+            <option value="2">镜像到 A3（HIVE 绑定 3 号）</option>
+            <option value="3">镜像到 A4（HIVE 绑定 4 号）</option>
+            <option value="4">镜像到 A5（HIVE 绑定 5 号）</option>
+            <option value="5">镜像到 A6（推荐：解放 A1~A5）</option>
+          </select>
         </div>
       </div>
     </section>

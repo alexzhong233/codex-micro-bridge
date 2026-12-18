@@ -33,14 +33,20 @@ function writeJsonAtomic(path, data) {
   renameSync(tmp, path);
 }
 
-function isFailed(payload) {
+function hasExplicitError(payload) {
   const exitCode = payload.exitCode ?? payload.exitStatus ?? payload.toolResult?.exitCode;
   return Boolean(
     payload.error ||
     payload.toolResult?.error ||
+    (exitCode !== undefined && exitCode !== null && exitCode !== '' && Number.isFinite(Number(exitCode)) && Number(exitCode) !== 0)
+  );
+}
+
+function isCanceled(payload, stopReason = '') {
+  return Boolean(
     payload.canceled === true ||
     payload.cancelled === true ||
-    (exitCode !== undefined && exitCode !== null && exitCode !== '' && Number.isFinite(Number(exitCode)) && Number(exitCode) !== 0)
+    /CANCEL/.test(stopReason)
   );
 }
 
@@ -84,17 +90,21 @@ function deriveNextEntry(payload, prev, now) {
       break;
     case 'PostToolUse':
     case 'PostInvocation':
-      phase = isFailed(payload) ? 'error' : 'thinking';
+      phase = hasExplicitError(payload) ? 'error' : 'thinking';
       unread = false;
       break;
     case 'Stop':
       lastStopAt = now;
-      if (isFailed(payload) || /ERROR|CANCEL|FAIL|^MAX_|TERMINAL_CUSTOM_HOOK/.test(stopReason)) {
+      if (hasExplicitError(payload) || /ERROR|FAIL|^MAX_|TERMINAL_CUSTOM_HOOK/.test(stopReason)) {
         phase = 'error';
+        unread = true;
+      } else if (isCanceled(payload, stopReason)) {
+        phase = 'idle';
+        unread = false;
       } else {
         phase = 'done';
+        unread = true;
       }
-      unread = true;
       break;
     default:
       break;

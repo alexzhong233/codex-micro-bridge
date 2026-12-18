@@ -224,17 +224,48 @@
     if (document.activeElement !== $('slot-switch-aux-select')) {
       $('slot-switch-aux-select').value = cfg.slotSwitchAuxMode || 'keep';
     }
-    $('ambient-sync-toggle').checked = Boolean(cfg.ambientSync);
+    $('pin-topbar-toggle').checked = cfg.pinTopBar !== false;
+    const ambientOn = Boolean(cfg.ambientSync);
+    const ambientMode = cfg.ambientSyncMode || 'smart_all';
+    const isMade90View = (appState?.effectiveLayoutView || 'made90') === 'made90';
+    const mirrorSlot = Number.isInteger(cfg.hiveMirrorSlot) ? cfg.hiveMirrorSlot : (cfg.mirrorAmbientToA1 === false ? -1 : 0);
+
+    $('ambient-sync-toggle').checked = ambientOn;
     if (document.activeElement !== $('ambient-mode-select')) {
-      $('ambient-mode-select').value = cfg.ambientSyncMode || 'smart_all';
+      $('ambient-mode-select').value = ambientMode;
     }
-    $('mirror-a1-toggle').checked = cfg.mirrorAmbientToA1 !== false;
+    $('ambient-mode-select').disabled = !ambientOn;
+    $('ambient-mode-row').classList.toggle('is-disabled', !ambientOn);
+    if ($('ambient-mode-title')) {
+      $('ambient-mode-title').textContent = isMade90View ? '大灯箱联动模式（MADE90）' : '氛围灯联动模式（Codex Micro）';
+    }
+
+    $('mirror-a1-row').hidden = !isMade90View;
+    if (document.activeElement !== $('mirror-slot-select')) {
+      $('mirror-slot-select').value = String(mirrorSlot);
+    }
+    $('mirror-slot-select').disabled = !ambientOn;
+    $('mirror-a1-row').classList.toggle('is-disabled', !ambientOn);
+
     const amb = appState?.ambientTarget;
-    if (amb) {
-      const mirrorNote = amb.mirroredToA1 ? ' · 已镜像到 A1 大灯箱' : '';
+    if (!ambientOn) {
+      $('ambient-target-hint').textContent = '已关闭大灯箱 / 氛围灯联动';
+    } else if (amb) {
+      const mirroredSlot = Number.isInteger(amb.mirroredToSlot) ? amb.mirroredToSlot : (amb.mirroredToA1 ? 0 : null);
+      const mirrorNote = mirroredSlot !== null ? ` · 已镜像到 A${mirroredSlot + 1} 大灯箱` : '';
       $('ambient-target-hint').textContent = `当前大灯箱联动：${amb.label}（${amb.phaseLabel}）· ${amb.title}${mirrorNote}`;
     } else {
       $('ambient-target-hint').textContent = '选择 1~6 号对话中谁来驱动键盘大灯箱 / 氛围灯';
+    }
+
+    if (!ambientOn) {
+      $('mirror-a1-hint').textContent = '请先开启上方状态联动';
+    } else if (mirrorSlot < 0) {
+      $('mirror-a1-hint').textContent = '已关闭镜像，1~6 号键灯严格 1:1 对应';
+    } else if (ambientMode === `slot_${mirrorSlot}`) {
+      $('mirror-a1-hint').textContent = `已直接跟随 A${mirrorSlot + 1}，无需镜像`;
+    } else {
+      $('mirror-a1-hint').textContent = `需与 HIVE 绑定槽位（A${mirrorSlot + 1}）一致，推荐 A6 不占 A1~A5 键灯`;
     }
   }
 
@@ -738,7 +769,9 @@
       $('diag-hint').textContent = slot
         ? `已切换到 ${slot.label}：${slot.title}`
         : `已切换对话：${sw.conversationId.slice(0, 8)}`;
-      window.sidecar?.ui?.toggleConversation?.(sw.conversationId);
+      if (!sw.handledByCdp) {
+        window.sidecar?.ui?.toggleConversation?.(sw.conversationId);
+      }
       if (auxMode === 'auto_close') {
         setTimeout(() => {
           window.sidecar?.ui?.toggleAuxPane?.({ open: false });
@@ -825,9 +858,13 @@
   $('split-mic-toggle').addEventListener('change', (e) => updateConfig({ splitMicKey: e.target.checked }));
   $('single-focus-toggle').addEventListener('change', (e) => updateConfig({ singlePressFocus: e.target.checked }));
   $('slot-switch-aux-select').addEventListener('change', (e) => updateConfig({ slotSwitchAuxMode: e.target.value }));
+  $('pin-topbar-toggle').addEventListener('change', (e) => updateConfig({ pinTopBar: e.target.checked }));
   $('ambient-sync-toggle').addEventListener('change', (e) => updateConfig({ ambientSync: e.target.checked }));
   $('ambient-mode-select').addEventListener('change', (e) => updateConfig({ ambientSyncMode: e.target.value }));
-  $('mirror-a1-toggle').addEventListener('change', (e) => updateConfig({ mirrorAmbientToA1: e.target.checked }));
+  $('mirror-slot-select').addEventListener('change', (e) => {
+    const slot = Number(e.target.value);
+    updateConfig({ hiveMirrorSlot: slot, mirrorAmbientToA1: slot >= 0 });
+  });
 
   $('view-made90').addEventListener('click', () => updateConfig({ layoutView: 'made90' }));
   $('view-codex').addEventListener('click', () => updateConfig({ layoutView: 'codex_micro' }));

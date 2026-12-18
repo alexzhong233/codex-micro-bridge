@@ -876,12 +876,12 @@ export default function Panel() {
             <Separator />
 
             <Switch
-              label="大灯箱 / 氛围灯联动状态"
+              label="大灯箱 / 氛围灯状态联动"
               checked={cfg.ambientSync}
               onChange={(v) => savePatch({ ambientSync: Boolean(v) })}
             />
             <Select
-              label="大灯箱联动模式"
+              label={isMade90View ? '大灯箱联动模式（MADE90）' : '氛围灯联动模式（Codex Micro）'}
               value={cfg.ambientSyncMode}
               disabled={!cfg.ambientSync}
               options={[
@@ -891,19 +891,47 @@ export default function Panel() {
               ]}
               onChange={(v) => savePatch({ ambientSyncMode: String(v) })}
             />
-            <Switch
-              label="兼容 HIVE 绑定 A1（镜像同步到 1 号通道）"
-              checked={cfg.mirrorAmbientToA1 !== false}
-              disabled={!cfg.ambientSync}
-              onChange={(v) => savePatch({ mirrorAmbientToA1: Boolean(v) })}
-            />
-            <Text muted size="xs">
-              用法：在 MelGeek HIVE 开启「增强状态指示」并绑定到 1 号（A1），再将上方模式设为智能联动或跟随焦点。副作用：当 2~6 号驱动大灯箱时，小键盘 1 号键灯会同步变色（1 号键切换目标不变）。
-            </Text>
-            {state.ambientTarget ? (
+            {isMade90View ? (
+              <>
+                <Select
+                  label="MADE90 专属 · HIVE 大灯箱镜像通道"
+                  value={String(Number.isInteger(cfg.hiveMirrorSlot) ? cfg.hiveMirrorSlot : (cfg.mirrorAmbientToA1 === false ? -1 : 0))}
+                  disabled={!cfg.ambientSync}
+                  options={[
+                    { value: '-1', label: '关闭（仅 1:1 槽位键灯）' },
+                    { value: '0', label: '镜像到 A1（HIVE 绑定 1 号）' },
+                    { value: '1', label: '镜像到 A2（HIVE 绑定 2 号）' },
+                    { value: '2', label: '镜像到 A3（HIVE 绑定 3 号）' },
+                    { value: '3', label: '镜像到 A4（HIVE 绑定 4 号）' },
+                    { value: '4', label: '镜像到 A5（HIVE 绑定 5 号）' },
+                    { value: '5', label: '镜像到 A6（推荐：解放 A1~A5）' }
+                  ]}
+                  onChange={(v) => {
+                    const slot = Number(v)
+                    savePatch({ hiveMirrorSlot: slot, mirrorAmbientToA1: slot >= 0 })
+                  }}
+                />
+                <Text muted size="xs">
+                  {!cfg.ambientSync
+                    ? '请先开启上方状态联动'
+                    : (Number.isInteger(cfg.hiveMirrorSlot) ? cfg.hiveMirrorSlot : (cfg.mirrorAmbientToA1 === false ? -1 : 0)) < 0
+                      ? '已关闭镜像，1~6 号键灯严格 1:1 对应'
+                      : '需与 HIVE 绑定槽位一致，推荐 A6 不占 A1~A5 键灯'}
+                </Text>
+              </>
+            ) : null}
+            {!cfg.ambientSync ? (
+              <Text muted size="xs">
+                已关闭大灯箱 / 氛围灯联动
+              </Text>
+            ) : state.ambientTarget ? (
               <Text size="xs" tone="accent">
                 当前大灯箱：{state.ambientTarget.label}（{state.ambientTarget.phaseLabel}）· {state.ambientTarget.title}
-                {state.ambientTarget.mirroredToA1 ? ' · 已镜像到 A1' : ''}
+                {Number.isInteger(state.ambientTarget.mirroredToSlot)
+                  ? ` · 已镜像到 A${Number(state.ambientTarget.mirroredToSlot) + 1}`
+                  : state.ambientTarget.mirroredToA1
+                    ? ' · 已镜像到 A1'
+                    : ''}
               </Text>
             ) : null}
 

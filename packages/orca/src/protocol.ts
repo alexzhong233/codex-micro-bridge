@@ -18,6 +18,7 @@ export interface MicroConfigView {
   ambientSync: boolean
   ambientSyncMode: string
   mirrorAmbientToA1: boolean
+  hiveMirrorSlot: number
   autoDimMinutes: number
   dimOnScreenLock: boolean
   singlePressFocus: boolean
@@ -36,6 +37,7 @@ export interface MicroAmbientTarget {
   phaseLabel: string
   colorHex: string
   mirroredToA1: boolean
+  mirroredToSlot?: number | null
 }
 
 export interface MicroSlot {
@@ -94,6 +96,7 @@ export interface MicroConfigPatch {
   ambientSync?: boolean
   ambientSyncMode?: string
   mirrorAmbientToA1?: boolean
+  hiveMirrorSlot?: number
   autoDimMinutes?: number
   dimOnScreenLock?: boolean
   singlePressFocus?: boolean

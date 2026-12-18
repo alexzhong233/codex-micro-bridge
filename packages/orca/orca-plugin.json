@@ -20,12 +20,22 @@
       }
     ],
     "events": [
-      { "on": "agent.status.changed" },
-      { "on": "workspace.changed" }
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
     ],
     "commands": [
-      { "id": "micro.openPanel", "title": "Codex Micro: 打开面板" },
-      { "id": "micro.refresh", "title": "Codex Micro: 刷新状态" }
+      {
+        "id": "micro.openPanel",
+        "title": "Codex Micro: 打开面板"
+      },
+      {
+        "id": "micro.refresh",
+        "title": "Codex Micro: 刷新状态"
+      }
     ],
     "statusBarItems": [
       {
@@ -39,11 +49,25 @@
     ]
   },
   "capabilities": [
-    { "kind": "agent:read" },
-    { "kind": "workspace:read" },
-    { "kind": "workspace:write" },
-    { "kind": "terminal:send" },
-    { "kind": "agent:launch" },
-    { "kind": "storage:own" }
-  ]
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ],
+  "icon": "assets/icon.png",
+  "repository": "https://github.com/alexzhong233/codex-micro-bridge"
 }

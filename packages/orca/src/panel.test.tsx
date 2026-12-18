@@ -51,6 +51,7 @@ function makeState(title: string): any {
       ambientSync: true,
       ambientSyncMode: 'smart_all',
       mirrorAmbientToA1: true,
+      hiveMirrorSlot: 0,
       autoDimMinutes: 3,
       dimOnScreenLock: true,
       singlePressFocus: false,
@@ -128,6 +129,28 @@ test('shows interactive MADE90 keyboard, inspects A1 slot, and focuses via worke
   await view.press({ text: '聚焦 A1' })
   assert.equal(focusedIndex, 0)
   assert.ok(view.find({ text: 'Claude 修 bug（已聚焦）' }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('hides HIVE bind-A1 in codex_micro view and shows disabled hint when ambientSync is off', async () => {
+  const host = mockHost({
+    requests: {
+      'micro.getState': () => {
+        const s = makeState('Claude 修 bug')
+        s.effectiveLayoutView = 'codex_micro'
+        s.config.ambientSync = false
+        return s
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+
+  await view.select({ label: 'Codex Micro' }, 'settings')
+  assert.ok(view.find({ text: '已关闭大灯箱 / 氛围灯联动' }))
+  assert.equal(view.findAll({ label: 'MADE90 专属 · HIVE 大灯箱镜像通道' }).length, 0)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

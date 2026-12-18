@@ -14,12 +14,16 @@ codex-micro-bridge/
 │   ├── hook/macos/             # Antigravity hook UNIX socket 客户端 (C)
 │   └── hook/win/               # Antigravity hook loopback TCP 客户端 (Go)
 ├── packages/
+│   ├── shared/                 # 双端共用核心源码（协议、Sticky Owner、配置与动作核心）
 │   ├── agy/                    # Antigravity 插件 (codex-micro-agy)
 │   └── orca/                   # Orca 插件 (codex-micro-orca)
 ├── scripts/
 │   ├── build-native.sh         # 编译原生二进制（Go 构建开启 -trimpath -ldflags="-s -w"）
-│   ├── install-agy.sh          # 编译并安装 Antigravity 插件到 ~/.gemini/config/plugins/codex-micro-agy
-│   └── install-orca.sh         # 编译并校验 Orca 插件 packages/orca
+│   ├── sync-shared.mjs         # 将 packages/shared 同步/校验到 agy 与 orca 独立包目录
+│   ├── install-agy.sh          # 同步共享模块、编译并安装 Antigravity 插件到 ~/.gemini/config/plugins/codex-micro-agy
+│   └── install-orca.sh         # 同步共享模块、编译并校验 Orca 插件 packages/orca
+├── tests/
+│   └── shared.test.mjs         # 共享核心模块与 hook-bridge 单元测试
 └── .github/workflows/release.yml
 ```
 
@@ -54,11 +58,16 @@ orca plugin dev load ./packages/orca --approve
 ## 测试
 
 ```sh
-# Go 协议单元测试
+# 共享核心与 hook-bridge 单元测试 / 同步校验
+node --test tests/shared.test.mjs
+node scripts/sync-shared.mjs --check
+
+# Go 协议与 Windows hook 单元测试
 go -C native/hid/win test ./...
+go -C native/hook/win test ./...
 
 # Orca 插件单元测试与面板检查
-orca plugin test ./packages/orca
+MICRO_ORCA_NO_HARDWARE=1 orca plugin test ./packages/orca
 ```
 
 ## 双端共存说明

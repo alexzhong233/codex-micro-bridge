@@ -2,7 +2,7 @@ import dgram from 'node:dgram';
 import net from 'node:net';
 import { createServer } from 'node:http';
 import { spawn, execFile } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, watchFile } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, watch, writeFileSync, watchFile } from 'node:fs';
 import { basename, dirname, join, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyHookPayload } from '../../scripts/hook-bridge.mjs';
@@ -22,6 +22,7 @@ import {
 import {
   buildRgbCfgRequest,
   buildThStatusRequest,
+  createAmbientTargetPicker,
   paletteForPreset,
   parseDeviceRpcMessage,
   pickAmbientTargetSlot,
@@ -29,6 +30,7 @@ import {
 } from './protocol.mjs';
 import { ActionExecutor } from './actions.mjs';
 import { createOwnerCoordinator } from './owner.mjs';
+import { createTopBarPin } from './cdp-pin.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = dirname(dirname(__dirname));
@@ -132,17 +134,63 @@ function mapLsRunState(runState) {
   return 'idle';
 }
 
+const STALE_ALERT_MS = 15 * 60_000;
+const STALE_RUNNING_MS = 20 * 60_000;
+const ACTIVE_PHASE_HOLD_MS = 1000;
+const displayedPhaseState = new Map(); // conversationId -> { phase, since }
+let phaseHoldTimer = null;
+
+function schedulePhaseHoldRefresh(delayMs) {
+  if (phaseHoldTimer) return;
+  phaseHoldTimer = setTimeout(() => {
+    phaseHoldTimer = null;
+    syncHardwareLeds(false);
+  }, Math.max(20, delayMs));
+  phaseHoldTimer.unref?.();
+}
+
 function buildMergedConversationMap() {
   const hook = readHookState();
   const hookConvs = hook?.conversations && typeof hook.conversations === 'object' ? hook.conversations : {};
   const merged = new Map();
+  const now = Date.now();
+  let minHoldRemaining = 0;
 
   for (const [id, entry] of Object.entries(hookConvs)) {
     const ack = acknowledgedAt.get(id) ?? 0;
-    const unread = Boolean(entry.unread) && (entry.lastStopAt ?? 0) > ack;
-    let phase = entry.phase || 'idle';
-    if (phase === 'done' && !unread) phase = 'idle';
+    const lastStopAt = entry.lastStopAt ?? 0;
     const meta = conversationMeta.get(id);
+    const updatedAt = Math.max(entry.updatedAt || 0, meta?.updatedAt || 0);
+    const ageMs = now - (lastStopAt || entry.updatedAt || 0);
+    const unread = Boolean(entry.unread) && lastStopAt > ack && ageMs < STALE_ALERT_MS;
+    let phase = entry.phase || 'idle';
+    if ((phase === 'done' || phase === 'error') && !unread) {
+      phase = 'idle';
+    } else if (
+      (phase === 'thinking' || phase === 'tool') &&
+      (now - (entry.updatedAt || 0)) >= STALE_RUNNING_MS &&
+      mapLsRunState(meta?.runState) === 'idle'
+    ) {
+      phase = 'idle';
+    }
+    if (phase === 'thinking' || phase === 'tool') {
+      const prev = displayedPhaseState.get(id);
+      if (prev && (prev.phase === 'thinking' || prev.phase === 'tool') && prev.phase !== phase) {
+        const remaining = ACTIVE_PHASE_HOLD_MS - (now - prev.since);
+        if (remaining > 0) {
+          phase = prev.phase;
+          if (!minHoldRemaining || remaining < minHoldRemaining) {
+            minHoldRemaining = remaining;
+          }
+        } else {
+          displayedPhaseState.set(id, { phase, since: now });
+        }
+      } else if (!prev || prev.phase !== phase) {
+        displayedPhaseState.set(id, { phase, since: now });
+      }
+    } else {
+      displayedPhaseState.delete(id);
+    }
     merged.set(id, {
       conversationId: id,
       title: meta?.title || entry.workspaceName || `会话 ${id.slice(0, 6)}`,
@@ -150,8 +198,11 @@ function buildMergedConversationMap() {
       phase,
       tool: entry.tool || null,
       unread,
-      updatedAt: Math.max(entry.updatedAt || 0, meta?.updatedAt || 0),
+      updatedAt,
     });
+  }
+  if (minHoldRemaining > 0) {
+    schedulePhaseHoldRefresh(minHoldRemaining + 20);
   }
 
   for (const [id, meta] of conversationMeta.entries()) {
@@ -281,6 +332,23 @@ function sendRpc(rpcObj) {
 }
 
 let lastLedSignature = '';
+const ambientPicker = createAmbientTargetPicker({ holdMs: 1400 });
+let ambientHoldTimer = null;
+
+function scheduleAmbientHoldRefresh(delayMs) {
+  if (ambientHoldTimer) return;
+  ambientHoldTimer = setTimeout(() => {
+    ambientHoldTimer = null;
+    syncHardwareLeds(false);
+  }, Math.max(20, delayMs));
+  ambientHoldTimer.unref?.();
+}
+
+function getEffectiveHiveMirrorSlot() {
+  if (Number.isInteger(config.hiveMirrorSlot)) return config.hiveMirrorSlot;
+  return config.mirrorAmbientToA1 === false ? -1 : 0;
+}
+
 function syncHardwareLeds(force = false) {
   const slots = computeSlots();
   const isLockedOff = Boolean(config.dimOnScreenLock && screenLocked);
@@ -296,7 +364,13 @@ function syncHardwareLeds(force = false) {
   }
   dimmed = nextDimmed;
 
-  const ambientTarget = pickAmbientTargetSlot(slots, focusedSlotIndex, config.ambientSyncMode);
+  const isMade90 = nativeDevice?.deviceKind === 'made90';
+  const mirrorSlot = getEffectiveHiveMirrorSlot();
+  const picked = ambientPicker.pick(slots, focusedSlotIndex, config.ambientSyncMode);
+  const ambientTarget = picked.target;
+  if (picked.holdRemainingMs > 0) {
+    scheduleAmbientHoldRefresh(picked.holdRemainingMs + 20);
+  }
   const sig = JSON.stringify({
     s: slots.map((x) => `${x.phase}:${x.conversationId ? 1 : 0}`),
     b: config.brightness,
@@ -304,7 +378,8 @@ function syncHardwareLeds(force = false) {
     d: dimmed,
     amb: config.ambientSync,
     ambMode: config.ambientSyncMode,
-    mirrorA1: config.mirrorAmbientToA1,
+    mirrorSlot,
+    m90: isMade90,
     at: ambientTarget?.slot ?? -1,
     atp: ambientTarget?.phase ?? 'unassigned',
     fi: focusedSlotIndex,
@@ -318,7 +393,6 @@ function syncHardwareLeds(force = false) {
   lastLedSignature = sig;
 
   if (!nativeConnected) return;
-  const isMade90 = nativeDevice?.deviceKind === 'made90';
   sendRpc(buildThStatusRequest(
     ++rpcSeq,
     slots,
@@ -330,7 +404,7 @@ function syncHardwareLeds(force = false) {
     config.ledSaturation,
     {
       ambientTargetSlot: ambientTarget,
-      mirrorAmbientToA1: Boolean(config.mirrorAmbientToA1 && isMade90),
+      mirrorTargetSlot: isMade90 ? mirrorSlot : -1,
     }
   ));
   sendRpc(buildRgbCfgRequest(++rpcSeq, ambientTarget, config.brightness, dimmed, config.ambientSync, isMade90, config.ledSaturation));
@@ -364,11 +438,24 @@ const executor = new ActionExecutor(sendBridgeCommand, (slotIdx, _meta) => {
     acknowledgedAt.set(target.conversationId, Date.now());
   }
   if (target?.conversationId) {
-    pendingSwitch = {
-      seq: pendingSwitch.seq + 1,
-      conversationId: target.conversationId,
-      at: Date.now(),
-    };
+    const targetCid = target.conversationId;
+    if (config.slotSwitchAuxMode !== 'focus_only' && topBarPin) {
+      void topBarPin.switchConversation(targetCid).then((res) => {
+        pendingSwitch = {
+          seq: pendingSwitch.seq + 1,
+          conversationId: targetCid,
+          at: Date.now(),
+          handledByCdp: Boolean(res?.ok),
+        };
+      });
+    } else {
+      pendingSwitch = {
+        seq: pendingSwitch.seq + 1,
+        conversationId: targetCid,
+        at: Date.now(),
+        handledByCdp: false,
+      };
+    }
   }
   markActivity();
   syncHardwareLeds(true);
@@ -633,15 +720,25 @@ function snapshotState() {
     pendingSwitch,
     slots,
     ambientTarget: ambientTarget
-      ? {
-          slot: ambientTarget.slot,
-          label: ambientTarget.label,
-          title: ambientTarget.title,
-          phase: ambientTarget.phase,
-          phaseLabel: ambientTarget.phaseLabel,
-          colorHex: ambientTarget.colorHex,
-          mirroredToA1: Boolean(config.ambientSync && config.mirrorAmbientToA1 && ambientTarget.slot !== 0),
-        }
+      ? (() => {
+          const mirrorSlot = getEffectiveHiveMirrorSlot();
+          const mirroredToSlot = (
+            config.ambientSync &&
+            nativeDevice?.deviceKind === 'made90' &&
+            mirrorSlot >= 0 &&
+            ambientTarget.slot !== mirrorSlot
+          ) ? mirrorSlot : null;
+          return {
+            slot: ambientTarget.slot,
+            label: ambientTarget.label,
+            title: ambientTarget.title,
+            phase: ambientTarget.phase,
+            phaseLabel: ambientTarget.phaseLabel,
+            colorHex: ambientTarget.colorHex,
+            mirroredToSlot,
+            mirroredToA1: mirroredToSlot === 0,
+          };
+        })()
       : null,
     availableConversations: getAvailableConversations(),
     config,
@@ -652,11 +749,17 @@ function snapshotState() {
   };
 }
 
+const staticCache = new Map();
 function staticResponse(filename) {
-  const full = join(__dirname, filename);
-  const content = readFileSync(full);
-  const contentType = MIME[extname(filename)] || 'application/octet-stream';
-  return { contentType, body: content };
+  let cached = staticCache.get(filename);
+  if (!cached) {
+    const full = join(__dirname, filename);
+    const content = readFileSync(full);
+    const contentType = MIME[extname(filename)] || 'application/octet-stream';
+    cached = { contentType, body: content };
+    staticCache.set(filename, cached);
+  }
+  return cached;
 }
 
 function registerRoutes(registerPage, registerApi) {
@@ -683,6 +786,8 @@ function registerRoutes(registerPage, registerApi) {
       'ambientSync',
       'ambientSyncMode',
       'mirrorAmbientToA1',
+      'hiveMirrorSlot',
+      'pinTopBar',
     ]) {
       if (k in (data || {})) patch[k] = data[k];
     }
@@ -696,6 +801,10 @@ function registerRoutes(registerPage, registerApi) {
       patch.pinnedSlots = computeSlots().map((s) => s.conversationId || null);
     }
     config = patchConfig(patch);
+    if ('pinTopBar' in patch) {
+      if (config.pinTopBar !== false) topBarPin?.start();
+      else void topBarPin?.unmount();
+    }
     markActivity();
     syncHardwareLeds(true);
     return snapshotState();
@@ -926,6 +1035,7 @@ function startHookSocketServer() {
   srv.unref?.();
 
   const cleanup = () => {
+    topBarPin?.stop();
     ownerCoord.unregister();
     try { srv.close(); } catch {}
     if (!isWin) {
@@ -937,19 +1047,44 @@ function startHookSocketServer() {
   process.once('SIGTERM', cleanup);
 }
 
+const topBarPin = IS_STANDALONE
+  ? null
+  : createTopBarPin({
+      port: process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.SIDECAR_WEB_PORT,
+      token: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || process.env.ANTIGRAVITY_SIDECAR_WEB_UI_TOKEN || process.env.SIDECAR_UI_TOKEN || '',
+    });
+
 await bootServer();
 ownerCoord.register();
 startUdpNotifier();
 startHookSocketServer();
 startNativeBridge();
+if (config.pinTopBar !== false) {
+  topBarPin?.start();
+}
 if (ownerCoord.isOwner()) {
   syncHardwareLeds(true);
 }
 
-watchFile(HOOK_STATE_PATH, { interval: 500, persistent: false }, () => {
-  markActivity();
-  syncHardwareLeds(false);
-});
+function watchHookStateFile() {
+  const onHookChange = () => {
+    markActivity();
+    syncHardwareLeds(false);
+  };
+  try {
+    mkdirSync(dirname(HOOK_STATE_PATH), { recursive: true, mode: 0o700 });
+    const targetName = basename(HOOK_STATE_PATH);
+    const watcher = watch(dirname(HOOK_STATE_PATH), { persistent: false }, (_eventType, filename) => {
+      if (!filename || String(filename) === targetName) {
+        onHookChange();
+      }
+    });
+    watcher.unref?.();
+    return;
+  } catch {}
+  watchFile(HOOK_STATE_PATH, { interval: 2000, persistent: false }, onHookChange);
+}
+watchHookStateFile();
 setInterval(() => requestDeviceStatus(), 60_000).unref();
 setInterval(() => pollConversations(), 5_000).unref();
 setInterval(() => syncHardwareLeds(false), 10_000).unref();

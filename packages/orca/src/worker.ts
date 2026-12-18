@@ -27,6 +27,7 @@ import { createOwnerCoordinator, type OwnerCoordinator } from './owner.mjs'
 import {
   buildRgbCfgRequest,
   buildThStatusRequest,
+  createAmbientTargetPicker,
   paletteForPreset,
   parseDeviceRpcMessage,
   pickAmbientTargetSlot,
@@ -238,15 +239,26 @@ function snapshotState(): MicroState {
           : 'made90',
     ...(ownerCoord ? ownerCoord.getStatus() : { hardwareOwner: 'orca' as const, isHardwareOwner: true, peerOnline: false, codexOnline: false }),
     ambientTarget: ambientTarget
-      ? {
-          slot: ambientTarget.slot,
-          label: ambientTarget.label,
-          title: ambientTarget.title,
-          phase: ambientTarget.phase,
-          phaseLabel: ambientTarget.phaseLabel,
-          colorHex: ambientTarget.colorHex,
-          mirroredToA1: Boolean(config.ambientSync && config.mirrorAmbientToA1 && ambientTarget.slot !== 0)
-        }
+      ? (() => {
+          const mirrorSlot = getEffectiveHiveMirrorSlot()
+          const mirroredToSlot =
+            config.ambientSync &&
+            nativeDevice?.deviceKind === 'made90' &&
+            mirrorSlot >= 0 &&
+            ambientTarget.slot !== mirrorSlot
+              ? mirrorSlot
+              : null
+          return {
+            slot: ambientTarget.slot,
+            label: ambientTarget.label,
+            title: ambientTarget.title,
+            phase: ambientTarget.phase,
+            phaseLabel: ambientTarget.phaseLabel,
+            colorHex: ambientTarget.colorHex,
+            mirroredToSlot,
+            mirroredToA1: mirroredToSlot === 0
+          }
+        })()
       : null,
     lastKeyEvent,
     slots: currentSlots,
@@ -273,6 +285,7 @@ function snapshotState(): MicroState {
       ambientSync: Boolean(config.ambientSync),
       ambientSyncMode: config.ambientSyncMode,
       mirrorAmbientToA1: config.mirrorAmbientToA1 !== false,
+      hiveMirrorSlot: getEffectiveHiveMirrorSlot(),
       autoDimMinutes: config.autoDimMinutes,
       dimOnScreenLock: Boolean(config.dimOnScreenLock),
       singlePressFocus: Boolean(config.singlePressFocus),
@@ -317,6 +330,23 @@ function updateStatusBar(): void {
     .catch(() => {})
 }
 
+const ambientPicker = createAmbientTargetPicker({ holdMs: 1400 })
+let ambientHoldTimer: any = null
+
+function scheduleAmbientHoldRefresh(delayMs: number): void {
+  if (ambientHoldTimer) return
+  ambientHoldTimer = setTimeout(() => {
+    ambientHoldTimer = null
+    syncHardwareLeds(false)
+  }, Math.max(20, delayMs))
+  ambientHoldTimer.unref?.()
+}
+
+function getEffectiveHiveMirrorSlot(): number {
+  if (Number.isInteger(config.hiveMirrorSlot)) return config.hiveMirrorSlot
+  return config.mirrorAmbientToA1 === false ? -1 : 0
+}
+
 function syncHardwareLeds(force = false): void {
   const slots = currentSlots
   const isLockedOff = Boolean(config.dimOnScreenLock && screenLocked)
@@ -328,7 +358,13 @@ function syncHardwareLeds(force = false): void {
   if (hasBusyOrUnread && !isLockedOff) lastActivityAt = Date.now()
   dimmed = nextDimmed
 
-  const ambientTarget = pickAmbientTargetSlot(slots, focusedSlotIndex, config.ambientSyncMode)
+  const isMade90 = nativeDevice?.deviceKind === 'made90'
+  const mirrorSlot = getEffectiveHiveMirrorSlot()
+  const picked = ambientPicker.pick(slots, focusedSlotIndex, config.ambientSyncMode)
+  const ambientTarget = picked.target
+  if (picked.holdRemainingMs > 0) {
+    scheduleAmbientHoldRefresh(picked.holdRemainingMs + 20)
+  }
   const sig = JSON.stringify({
     s: slots.map((x) => `${x.phase}:${x.agentId ? 1 : 0}`),
     b: config.brightness,
@@ -336,7 +372,8 @@ function syncHardwareLeds(force = false): void {
     d: dimmed,
     amb: config.ambientSync,
     ambMode: config.ambientSyncMode,
-    mirrorA1: config.mirrorAmbientToA1,
+    mirrorSlot,
+    m90: isMade90,
     at: ambientTarget?.slot ?? -1,
     atp: ambientTarget?.phase ?? 'unassigned',
     fi: focusedSlotIndex
@@ -348,11 +385,10 @@ function syncHardwareLeds(force = false): void {
   }
   lastLedSignature = sig
   if (!nativeConnected) return
-  const isMade90 = nativeDevice?.deviceKind === 'made90'
   sendRpc(
     buildThStatusRequest(++rpcSeq, slots, config.brightness, dimmed, focusedSlotIndex, config.ambientSync, isMade90, config.ledSaturation, {
       ambientTargetSlot: ambientTarget,
-      mirrorAmbientToA1: Boolean(config.mirrorAmbientToA1 && isMade90)
+      mirrorTargetSlot: isMade90 ? mirrorSlot : -1
     })
   )
   sendRpc(buildRgbCfgRequest(++rpcSeq, ambientTarget, config.brightness, dimmed, config.ambientSync, isMade90, config.ledSaturation))
@@ -876,6 +912,8 @@ async function collectViaCli(workspaces: any[]): Promise<AgentEntry[]> {
   return []
 }
 
+let lastCliPollAt = 0
+
 function refreshAgents(): Promise<void> {
   if (!api) return Promise.resolve()
   // Share one in-flight refresh: event-driven and panel-driven callers that
@@ -894,7 +932,9 @@ function refreshAgents(): Promise<void> {
     const hostResult = await collectViaHost(workspaces)
     let entries = hostResult.entries
     let source = 'host'
-    if (entries.length === 0 && !noHardware) {
+    const nowMs = Date.now()
+    if (entries.length === 0 && !noHardware && (hostResult.error || nowMs - lastCliPollAt >= 30_000)) {
+      lastCliPollAt = nowMs
       const cliEntries = await collectViaCli(workspaces)
       if (cliEntries.length > 0) {
         entries = cliEntries

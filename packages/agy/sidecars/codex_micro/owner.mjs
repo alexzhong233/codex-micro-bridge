@@ -1,13 +1,16 @@
+// Shared source of truth: packages/shared/owner.mjs. Synced to
+// packages/agy/sidecars/codex_micro/owner.mjs and packages/orca/src/owner.mjs.
 // Sticky Owner coordinator for 3-way coexistence across codex-micro-agy, codex-micro-orca, and ChatGPT/Codex.
 // @author zhongzhaorui
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   mkdirSync,
   readFileSync,
   renameSync,
   unwatchFile,
+  watch,
   watchFile,
   writeFileSync,
 } from 'node:fs';
@@ -83,6 +86,8 @@ export function createOwnerCoordinator({
   let lastReportedOwn = null;
   let registered = false;
   let watching = false;
+  let dirWatcher = null;
+  let pollingFallback = false;
 
   function notifyIfChanged(nextOwn) {
     if (lastReportedOwn === null) {
@@ -126,6 +131,58 @@ export function createOwnerCoordinator({
     }
     cachedOwner = selfId;
     return true;
+  }
+
+  function startPollingFallback() {
+    if (!watching || pollingFallback) return;
+    pollingFallback = true;
+    try {
+      watchFile(ownerPath, { interval: 1000, persistent: false }, () => {
+        if (watching) syncFromDisk();
+      });
+    } catch {}
+  }
+
+  function startWatching() {
+    if (watching) return;
+    watching = true;
+    const targetDir = dirname(ownerPath);
+    const targetName = basename(ownerPath);
+    try {
+      const watcher = watch(targetDir, { persistent: false }, (_eventType, filename) => {
+        if (!watching) return;
+        const name = filename == null ? '' : String(filename);
+        if (!name || name === targetName) syncFromDisk();
+      });
+      dirWatcher = watcher;
+      watcher.on('error', () => {
+        if (dirWatcher !== watcher) return;
+        try {
+          watcher.close();
+        } catch {}
+        dirWatcher = null;
+        startPollingFallback();
+      });
+    } catch {
+      startPollingFallback();
+    }
+  }
+
+  function stopWatching() {
+    if (!watching) return;
+    watching = false;
+    if (dirWatcher) {
+      try {
+        dirWatcher.close();
+      } catch {}
+      dirWatcher = null;
+    }
+    if (pollingFallback) {
+      pollingFallback = false;
+      try {
+        unwatchFile(ownerPath);
+      } catch {}
+    }
   }
 
   function syncFromDisk() {
@@ -194,23 +251,13 @@ export function createOwnerCoordinator({
     });
     const own = applyState(state);
     lastReportedOwn = own;
-    if (!watching) {
-      watching = true;
-      watchFile(ownerPath, { interval: 400, persistent: false }, () => {
-        syncFromDisk();
-      });
-    }
+    startWatching();
     return getStatus();
   }
 
   function unregister() {
     registered = false;
-    if (watching) {
-      watching = false;
-      try {
-        unwatchFile(ownerPath);
-      } catch {}
-    }
+    stopWatching();
     if (!enabled) return;
     try {
       updateOwnerFile((s) => {

@@ -6,6 +6,7 @@ set -eu
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 ORCA_PKG="$REPO_ROOT/packages/orca"
 
+node "$REPO_ROOT/scripts/sync-shared.mjs"
 sh "$REPO_ROOT/scripts/build-native.sh"
 
 if command -v orca >/dev/null 2>&1; then

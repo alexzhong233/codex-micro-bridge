@@ -102,9 +102,20 @@ static NSString *HostTagForApp(NSRunningApplication *app) {
 }
 
 static pid_t FindRunningCodexPid(void) {
+  static pid_t cachedPid = 0;
+  if (cachedPid != 0) {
+    NSRunningApplication *cached =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:cachedPid];
+    if (cached && !cached.terminated &&
+        [HostTagForApp(cached) isEqualToString:@"codex"]) {
+      return cachedPid;
+    }
+    cachedPid = 0;
+  }
   for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
     if (!app.terminated && [HostTagForApp(app) isEqualToString:@"codex"]) {
-      return app.processIdentifier;
+      cachedPid = app.processIdentifier;
+      return cachedPid;
     }
   }
   return 0;
@@ -788,13 +799,32 @@ static void HandleConfigDeviceRemoved(void *context, IOReturn result, void *send
         return;
       }
       NSURL *targetURL = nil;
-      for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
-        if ([app.localizedName isEqualToString:name] ||
-            [app.bundleIdentifier.lowercaseString containsString:name.lowercaseString]) {
-          targetURL = app.bundleURL;
-          break;
+      static pid_t cachedTargetPid = 0;
+      static NSString *cachedTargetName = nil;
+      NSRunningApplication *target = nil;
+      if (cachedTargetPid != 0 && [cachedTargetName isEqualToString:name]) {
+        NSRunningApplication *cached =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:cachedTargetPid];
+        if (cached && !cached.terminated &&
+            ([cached.localizedName isEqualToString:name] ||
+             [cached.bundleIdentifier.lowercaseString containsString:name.lowercaseString])) {
+          target = cached;
+        } else {
+          cachedTargetPid = 0;
         }
       }
+      if (!target) {
+        for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+          if ([app.localizedName isEqualToString:name] ||
+              [app.bundleIdentifier.lowercaseString containsString:name.lowercaseString]) {
+            target = app;
+            cachedTargetPid = app.processIdentifier;
+            cachedTargetName = name;
+            break;
+          }
+        }
+      }
+      targetURL = target.bundleURL;
       if (targetURL) {
         NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
         cfg.activates = YES;
