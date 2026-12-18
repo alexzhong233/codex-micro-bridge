@@ -1,0 +1,49 @@
+{
+  "manifestVersion": 2,
+  "id": "codex-micro-orca",
+  "name": "Codex Micro",
+  "version": "0.1.0",
+  "description": "Codex Micro / MelGeek MADE90 (Codex Mode) hardware bridge for Orca agents: live 6-slot agent status LEDs and customizable hardware actions.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "codex-micro",
+        "title": "Codex Micro",
+        "icon": "blocks",
+        "entry": "panels/index.html"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" }
+    ],
+    "commands": [
+      { "id": "micro.openPanel", "title": "Codex Micro: 打开面板" },
+      { "id": "micro.refresh", "title": "Codex Micro: 刷新状态" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "micro-status",
+        "text": "Codex Micro",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "Codex Micro 硬件桥状态（点击打开面板）",
+        "command": "micro.openPanel"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "agent:read" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "terminal:send" },
+    { "kind": "agent:launch" },
+    { "kind": "storage:own" }
+  ]
+}

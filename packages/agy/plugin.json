@@ -1,0 +1,15 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "codex-micro-agy",
+  "displayName": "Codex Micro",
+  "version": "0.1.0",
+  "description": "Connect MelGeek MADE90 (Codex Mode) and Work Louder Codex Micro to Antigravity with live 6-slot agent status LEDs, dual visual keymap layouts, and customizable hardware actions.",
+  "author": {
+    "name": "zhongzhaorui"
+  },
+  "suggestedPrompts": [
+    "Open the Codex Micro hardware settings panel",
+    "Test the agent status LEDs on my MADE90 / Codex Micro"
+  ],
+  "repository": "https://github.com/alexzhong233/codex-micro-bridge"
+}

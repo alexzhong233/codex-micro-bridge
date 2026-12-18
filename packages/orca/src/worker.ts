@@ -1,0 +1,1214 @@
+// Codex Micro worker for Orca.
+//
+// Runs as a trusted-worker Node process. Spawns native/codex-micro-hid,
+// drives 6-slot agent LEDs and ambient light bar from Orca agents.list, and
+// stores config at ~/.config/codex-micro-orca/config.json with atomic RMW
+// merges. Optional dual-running arbitration uses ~/.config/codex-micro/owner.json.
+// @author zhongzhaorui
+//
+// Set MICRO_ORCA_NO_HARDWARE=1 to skip spawning the HID bridge and touching
+// on-disk config/owner files (used by `orca plugin check` / `orca plugin test`).
+import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { ActionExecutor, parseShortcutString } from './actions.mjs'
+import {
+  ACTION_CATALOG,
+  DEFAULT_KEY_BINDINGS,
+  DEFAULT_MADE90_MAP,
+  defaultConfig,
+  loadConfig,
+  mergeConfig,
+  patchConfig
+} from './config.mjs'
+import { createOwnerCoordinator, type OwnerCoordinator } from './owner.mjs'
+import {
+  buildRgbCfgRequest,
+  buildThStatusRequest,
+  paletteForPreset,
+  parseDeviceRpcMessage,
+  pickAmbientTargetSlot,
+  styleForPhase
+} from './device-protocol.mjs'
+import type { MicroConfigPatch, MicroSlot, MicroState } from './protocol'
+import './protocol'
+
+type AnyFn = (...args: any[]) => any
+
+interface AgentEntry {
+  id: string
+  title: string
+  workspaceName: string
+  workspaceId: string | null
+  terminalId: string | null
+  kind: string
+  agentName: string
+  state: string
+  phase: string
+  unread: boolean
+  updatedAt: number
+}
+
+let api: OrcaWorkerApi | null = null
+let config: any = defaultConfig()
+let ownerCoord: OwnerCoordinator | null = null
+let lastCodexPid = 0
+let noHardware = false
+let stopped = false
+
+let bridgeProc: any = null
+let bridgeLineBuf = ''
+let bridgeRestartTimer: any = null
+let nativeConnected = false
+let nativeDevice: any = null
+let batteryPct: number | null = null
+let isCharging = false
+let firmwareVersion: string | null = null
+let screenLocked = false
+let codexModeActive: boolean | null = null
+let hardwareLayer: number | null = null
+let orcaPinnedSlots: (string | null)[] = [null, null, null, null, null, null]
+let lastKeyEvent: { logicalKey: string | null; rawKey: string; at: number } | null = null
+let learnTargetLogical: string | null = null
+let liveKeymapSynced = false
+let inputMonitoring: any = null
+let accessibilityTrusted = false
+let pendingSwitch: { seq: number; conversationId: string | null; at: number } = { seq: 0, conversationId: null, at: 0 }
+let rpcLogs: { dir: string; summary: string; at: number }[] = []
+
+function pushLog(dir: string, summary: any): void {
+  const text = typeof summary === 'string' ? summary : JSON.stringify(summary)
+  rpcLogs.unshift({ dir, summary: String(text).slice(0, 300), at: Date.now() })
+  if (rpcLogs.length > 80) rpcLogs.length = 80
+}
+
+let focusedSlotIndex = 0
+let currentEntries: AgentEntry[] = []
+let currentSlots: MicroSlot[] = []
+let acknowledgedAt = new Map<string, number>()
+
+let lastActivityAt = Date.now()
+let dimmed = false
+let rpcSeq = 0
+let lastLedSignature = ''
+let lastPostSignature = ''
+let lastStatusBarSignature = ''
+let lastDiagSignature = ''
+let refreshing = false
+let refreshingPromise: Promise<void> | null = null
+let refreshTimer: any = null
+const timers: any[] = []
+const disposables: { dispose(): void }[] = []
+
+function log(message: string): void {
+  try {
+    api?.log(message)
+  } catch {}
+}
+
+function sendBridgeCommand(obj: any): boolean {
+  if (!bridgeProc?.stdin || bridgeProc.stdin.destroyed) return false
+  try {
+    bridgeProc.stdin.write(`${JSON.stringify(obj)}\n`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function sendRpc(rpcObj: any): boolean {
+  if (!nativeConnected) return false
+  if (rpcObj?.method !== 'v.oai.thstatus' && rpcObj?.method !== 'v.oai.rgbcfg') pushLog('TX', rpcObj)
+  return sendBridgeCommand({ cmd: 'send_rpc', json: rpcObj })
+}
+
+function phaseForState(state: string, id: string, stateStartedAt: number): { phase: string; unread: boolean } {
+  if (state === 'working') return { phase: 'thinking', unread: false }
+  if (state === 'blocked' || state === 'waiting') return { phase: 'awaiting', unread: false }
+  if (state === 'done') {
+    const ack = acknowledgedAt.get(id) ?? 0
+    const unread = stateStartedAt > ack
+    return { phase: unread ? 'done' : 'idle', unread }
+  }
+  return { phase: 'idle', unread: false }
+}
+
+function computeSlots(entries: AgentEntry[]): MicroSlot[] {
+  const byId = new Map(entries.map((e) => [e.id, e]))
+  const build = (i: number, item: AgentEntry | null, pinned = false): MicroSlot => {
+    const phase = item ? item.phase : 'unassigned'
+    const st = styleForPhase(phase, config.ledSaturation)
+    return {
+      slot: i,
+      label: `A${i + 1}`,
+      agentId: item?.id || null,
+      title: item?.title || '未分配 agent',
+      workspaceName: item?.workspaceName || '',
+      workspaceId: item?.workspaceId || null,
+      terminalId: item?.terminalId || null,
+      kind: item?.kind || '',
+      agentName: item?.agentName || '',
+      phase,
+      phaseLabel: st.label,
+      colorHex: st.hex,
+      state: item?.state || '',
+      unread: Boolean(item?.unread),
+      focused: i === focusedSlotIndex,
+      pinned
+    }
+  }
+
+  // Orca-local pins (panel 「固定」): stable slot <-> agent correspondence that
+  // survives activity reordering. Unpinned slots fill with the remaining
+  // agents by recent activity. Stored in plugin storage, not the shared config.
+  if (orcaPinnedSlots.some(Boolean)) {
+    const pinnedItems = orcaPinnedSlots.map((id) => (id ? byId.get(id) || null : null))
+    const used = new Set(pinnedItems.filter(Boolean).map((e) => (e as AgentEntry).id))
+    const rest = entries
+      .filter((e) => !used.has(e.id))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    let restIdx = 0
+    const slots: MicroSlot[] = []
+    for (let i = 0; i < 6; i++) {
+      const pinnedItem = pinnedItems[i]
+      const item = pinnedItem || (restIdx < rest.length ? rest[restIdx++] : null)
+      slots.push(build(i, item, Boolean(pinnedItem)))
+    }
+    return slots
+  }
+
+  if (config.agentKeyMode === 'manual') {
+    const pinned = Array.isArray(config.pinnedSlots) ? config.pinnedSlots : []
+    // The shared config may pin Antigravity conversation ids, which never
+    // match Orca agent ids. Only honor manual pins when at least one matches
+    // a current agent; otherwise fall through to recent-first sorting.
+    const hasMatch = pinned.some((id: any) => typeof id === 'string' && id.trim() && byId.has(id.trim()))
+    if (hasMatch) {
+      const slots: MicroSlot[] = []
+      for (let i = 0; i < 6; i++) {
+        const pinnedId = typeof pinned[i] === 'string' && pinned[i].trim() ? pinned[i].trim() : null
+        slots.push(build(i, pinnedId ? byId.get(pinnedId) || null : null))
+      }
+      return slots
+    }
+  }
+
+  const list = [...entries]
+  const priorityScore = (item: AgentEntry) => {
+    if (config.agentKeyMode === 'active_first') {
+      if (item.phase === 'awaiting' || item.phase === 'error') return 4
+      if (item.phase === 'thinking' || item.phase === 'tool') return 3
+      if (item.unread) return 2
+      return 1
+    }
+    return 1
+  }
+  list.sort((a, b) => {
+    const diff = priorityScore(b) - priorityScore(a)
+    if (diff !== 0) return diff
+    return (b.updatedAt || 0) - (a.updatedAt || 0)
+  })
+  const slots: MicroSlot[] = []
+  for (let i = 0; i < 6; i++) slots.push(build(i, list[i] || null))
+  return slots
+}
+
+function snapshotState(): MicroState {
+  const ambientTarget = pickAmbientTargetSlot(currentSlots, focusedSlotIndex, config.ambientSyncMode)
+  return {
+    connected: nativeConnected,
+    deviceKind: typeof nativeDevice?.deviceKind === 'string' ? nativeDevice.deviceKind : null,
+    deviceProduct: typeof nativeDevice?.product === 'string' ? nativeDevice.product : null,
+    batteryPct,
+    isCharging,
+    firmwareVersion,
+    focusedSlotIndex,
+    codexModeActive,
+    hardwareLayer,
+    inputMonitoring: typeof inputMonitoring === 'string' ? inputMonitoring : 'unknown',
+    liveKeymapSynced,
+    layoutView: config.layoutView || 'auto',
+    effectiveLayoutView:
+      config.layoutView === 'made90' || config.layoutView === 'codex_micro'
+        ? config.layoutView
+        : nativeDevice?.deviceKind === 'codex_micro'
+          ? 'codex_micro'
+          : 'made90',
+    ...(ownerCoord ? ownerCoord.getStatus() : { hardwareOwner: 'orca' as const, isHardwareOwner: true, peerOnline: false, codexOnline: false }),
+    ambientTarget: ambientTarget
+      ? {
+          slot: ambientTarget.slot,
+          label: ambientTarget.label,
+          title: ambientTarget.title,
+          phase: ambientTarget.phase,
+          phaseLabel: ambientTarget.phaseLabel,
+          colorHex: ambientTarget.colorHex,
+          mirroredToA1: Boolean(config.ambientSync && config.mirrorAmbientToA1 && ambientTarget.slot !== 0)
+        }
+      : null,
+    lastKeyEvent,
+    slots: currentSlots,
+    actionCatalog: ACTION_CATALOG,
+    phasePalette: paletteForPreset(config.ledSaturation),
+    availableAgents: [...currentEntries]
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 30)
+      .map((e) => ({
+        id: e.id,
+        title: e.title,
+        workspaceName: e.workspaceName,
+        phase: e.phase,
+        phaseLabel: styleForPhase(e.phase, config.ledSaturation).label,
+        updatedAt: e.updatedAt || 0
+      })),
+    rpcLogs: rpcLogs.slice(0, 20),
+    config: {
+      layoutView: config.layoutView || 'auto',
+      brightness: config.brightness,
+      ledSaturation: config.ledSaturation,
+      agentKeyMode: config.agentKeyMode || 'recent',
+      dialMode: config.dialMode,
+      ambientSync: Boolean(config.ambientSync),
+      ambientSyncMode: config.ambientSyncMode,
+      mirrorAmbientToA1: config.mirrorAmbientToA1 !== false,
+      autoDimMinutes: config.autoDimMinutes,
+      dimOnScreenLock: Boolean(config.dimOnScreenLock),
+      singlePressFocus: Boolean(config.singlePressFocus),
+      slashSubmitMode: config.slashSubmitMode,
+      splitMicKey: Boolean(config.splitMicKey),
+      made90PhysicalMap: JSON.parse(JSON.stringify(config.made90PhysicalMap || {})),
+      keyBindings: JSON.parse(JSON.stringify(config.keyBindings || {})),
+      rawKeyAliases: JSON.parse(JSON.stringify(config.rawKeyAliases || {}))
+    }
+  }
+}
+
+function postState(force = false): MicroState {
+  const state = snapshotState()
+  const sig = JSON.stringify(state)
+  if (!force && sig === lastPostSignature) return state
+  lastPostSignature = sig
+  try {
+    api?.panels.post('micro.stateChanged', { state })
+  } catch {}
+  return state
+}
+
+function updateStatusBar(): void {
+  if (!api?.host?.has?.('statusBar.update')) return
+  const slots = currentSlots
+  const awaiting = slots.filter((s) => s.phase === 'awaiting').length
+  const working = slots.filter((s) => s.phase === 'thinking' || s.phase === 'tool').length
+  const doneUnread = slots.filter((s) => s.unread).length
+  const tone = awaiting > 0 ? 'warning' : doneUnread > 0 ? 'success' : working > 0 ? 'accent' : 'neutral'
+  const text = awaiting > 0 ? `${awaiting} 待处理` : nativeConnected ? 'Codex Micro' : 'Micro 未连接'
+  const sig = `${tone}|${text}|${nativeConnected}`
+  if (sig === lastStatusBarSignature) return
+  lastStatusBarSignature = sig
+  void (api.host as any)
+    .call('statusBar.update', {
+      id: 'micro-status',
+      text,
+      tone,
+      tooltip: nativeDevice?.product || 'Codex Micro 硬件桥状态（点击打开面板）'
+    })
+    .catch(() => {})
+}
+
+function syncHardwareLeds(force = false): void {
+  const slots = currentSlots
+  const isLockedOff = Boolean(config.dimOnScreenLock && screenLocked)
+  const idleMs = Date.now() - lastActivityAt
+  const autoDimMs = (config.autoDimMinutes || 0) * 60_000
+  const isAutoDimmed = autoDimMs > 0 && idleMs >= autoDimMs
+  const hasBusyOrUnread = slots.some((s) => ['thinking', 'tool', 'awaiting', 'done', 'error'].includes(s.phase))
+  const nextDimmed = isLockedOff || (isAutoDimmed && !hasBusyOrUnread)
+  if (hasBusyOrUnread && !isLockedOff) lastActivityAt = Date.now()
+  dimmed = nextDimmed
+
+  const ambientTarget = pickAmbientTargetSlot(slots, focusedSlotIndex, config.ambientSyncMode)
+  const sig = JSON.stringify({
+    s: slots.map((x) => `${x.phase}:${x.agentId ? 1 : 0}`),
+    b: config.brightness,
+    sat: config.ledSaturation,
+    d: dimmed,
+    amb: config.ambientSync,
+    ambMode: config.ambientSyncMode,
+    mirrorA1: config.mirrorAmbientToA1,
+    at: ambientTarget?.slot ?? -1,
+    atp: ambientTarget?.phase ?? 'unassigned',
+    fi: focusedSlotIndex
+  })
+  if (!force && sig === lastLedSignature) return
+  if (ownerCoord && !ownerCoord.isOwner()) {
+    lastLedSignature = ''
+    return
+  }
+  lastLedSignature = sig
+  if (!nativeConnected) return
+  const isMade90 = nativeDevice?.deviceKind === 'made90'
+  sendRpc(
+    buildThStatusRequest(++rpcSeq, slots, config.brightness, dimmed, focusedSlotIndex, config.ambientSync, isMade90, config.ledSaturation, {
+      ambientTargetSlot: ambientTarget,
+      mirrorAmbientToA1: Boolean(config.mirrorAmbientToA1 && isMade90)
+    })
+  )
+  sendRpc(buildRgbCfgRequest(++rpcSeq, ambientTarget, config.brightness, dimmed, config.ambientSync, isMade90, config.ledSaturation))
+  log(
+    `LED sync dimmed=${dimmed} codexMode=${codexModeActive} ambient=${ambientTarget?.label ?? '-'}: ${slots
+      .map((s) => `${s.label}=${s.phase}`)
+      .join(' ')}`
+  )
+}
+
+function markActivity(): void {
+  const wasDimmed = dimmed
+  lastActivityAt = Date.now()
+  if (wasDimmed) syncHardwareLeds(true)
+}
+
+async function persistFocus(): Promise<void> {
+  try {
+    await api?.storage.set('focusedSlotIndex', focusedSlotIndex)
+  } catch {}
+}
+
+async function persistAcked(): Promise<void> {
+  try {
+    await api?.storage.set('ackedAt', Object.fromEntries(acknowledgedAt))
+  } catch {}
+}
+
+function ackSlot(slotIdx: number): void {
+  const target = currentSlots[slotIdx]
+  if (target?.agentId) {
+    acknowledgedAt.set(target.agentId, Date.now())
+    void persistAcked()
+    // A done agent that just got acknowledged drops back to idle.
+    currentSlots = computeSlots(currentEntries)
+  }
+}
+
+async function focusSlotByIndex(index: number): Promise<void> {
+  const clamped = Math.max(0, Math.min(5, Number(index) || 0))
+  focusedSlotIndex = clamped
+  ackSlot(clamped)
+  await persistFocus()
+  currentSlots = computeSlots(currentEntries)
+  syncHardwareLeds(true)
+  postState()
+  const slot = currentSlots[clamped]
+  if (!slot?.workspaceId || !api) return
+  try {
+    await (api.host as any).call('workspace.open', { workspaceId: slot.workspaceId })
+  } catch {}
+  if (slot.terminalId) {
+    try {
+      await (api.host as any).call('terminal.focus', { terminalId: slot.terminalId })
+    } catch {}
+  }
+}
+
+function focusApp(): void {
+  sendBridgeCommand({ cmd: 'activate_app', name: 'Orca' })
+}
+
+function bridgeShortcut(spec: string): void {
+  const parsed = parseShortcutString(spec)
+  if (!parsed) return
+  sendBridgeCommand({ cmd: 'keystroke', keyCode: parsed.keyCode, flags: parsed.flags })
+}
+
+async function sendTextToSlot(slot: MicroSlot | undefined, text: string, submit: boolean): Promise<void> {
+  if (!api) return
+  if (slot?.terminalId) {
+    try {
+      await (api.host as any).call('terminal.sendText', { terminalId: slot.terminalId, text, enter: submit })
+      return
+    } catch (e) {
+      log(`terminal.sendText failed: ${(e as Error)?.message || e}`)
+      return
+    }
+  }
+  // Chat agent (or empty slot): focus its workspace, then paste via the bridge.
+  if (slot?.workspaceId) {
+    try {
+      await (api.host as any).call('workspace.open', { workspaceId: slot.workspaceId })
+    } catch {}
+  }
+  focusApp()
+  setTimeout(() => {
+    sendBridgeCommand({ cmd: 'paste_text', text, submit })
+  }, 70)
+}
+
+function sendTextToFocused(text: string, submit: boolean): void {
+  void sendTextToSlot(currentSlots[focusedSlotIndex], text, submit)
+}
+
+async function approveFocused(): Promise<void> {
+  const slot = currentSlots[focusedSlotIndex]
+  if (slot?.terminalId && api) {
+    try {
+      await (api.host as any).call('terminal.sendText', { terminalId: slot.terminalId, text: '', enter: true })
+      return
+    } catch {}
+  }
+  void focusSlotByIndex(focusedSlotIndex)
+  focusApp()
+  setTimeout(() => bridgeShortcut('enter'), 40)
+}
+
+async function rejectFocused(): Promise<void> {
+  const slot = currentSlots[focusedSlotIndex]
+  if (slot?.terminalId && api) {
+    try {
+      await (api.host as any).call('terminal.sendText', { terminalId: slot.terminalId, text: '\u001b', enter: false })
+      return
+    } catch {}
+  }
+  void focusSlotByIndex(focusedSlotIndex)
+  focusApp()
+  setTimeout(() => bridgeShortcut('escape'), 40)
+}
+
+async function newConversation(): Promise<void> {
+  const slot = currentSlots[focusedSlotIndex]
+  if (slot?.workspaceId && slot.agentName && api) {
+    try {
+      await (api.host as any).call('agent.launch', { workspaceId: slot.workspaceId, agent: slot.agentName })
+      return
+    } catch (e) {
+      log(`agent.launch failed, falling back to Cmd+N: ${(e as Error)?.message || e}`)
+    }
+  }
+  focusApp()
+  setTimeout(() => bridgeShortcut('cmd+n'), 60)
+}
+
+const executor = new ActionExecutor(sendBridgeCommand, {
+  onSlotFocusChange: (slotIdx: number) => {
+    focusedSlotIndex = Math.max(0, Math.min(5, Number(slotIdx) || 0))
+    pendingSwitch = {
+      seq: pendingSwitch.seq + 1,
+      conversationId: currentSlots[focusedSlotIndex]?.agentId || null,
+      at: Date.now()
+    }
+    ackSlot(focusedSlotIndex)
+    void persistFocus()
+    currentSlots = computeSlots(currentEntries)
+    markActivity()
+    syncHardwareLeds(true)
+    postState()
+  },
+  focusSlotByIndex: (slotIdx: number) => {
+    void focusSlotByIndex(slotIdx)
+  },
+  focusApp,
+  focusAgy: () => {
+    ownerCoord?.handoverTo('agy', 'focus_agy')
+    sendBridgeCommand({ cmd: 'activate_app', name: 'Antigravity' })
+  },
+  switchHost: () => {
+    ownerCoord?.handoverTo('agy', 'switch_host')
+    sendBridgeCommand({ cmd: 'activate_app', name: 'Antigravity' })
+  },
+  focusCodex: () => {
+    ownerCoord?.handoverTo('codex', 'focus_codex', { codexPid: lastCodexPid })
+    sendBridgeCommand({ cmd: 'activate_app', name: 'ChatGPT' })
+  },
+  sendTextToFocused,
+  approve: () => void approveFocused(),
+  rejectOrStop: () => void rejectFocused(),
+  newConversation: () => void newConversation(),
+  togglePanel: () => {
+    focusApp()
+    setTimeout(() => bridgeShortcut('cmd+l'), 60)
+  }
+})
+
+function executeLogicalKey(logicalKey: string): any {
+  const binding = config.keyBindings?.[logicalKey]
+  if (!binding) return { executed: false, reason: 'no_binding' }
+  return executor.executeBinding(binding, {
+    singlePressFocus: config.singlePressFocus,
+    slashSubmitMode: config.slashSubmitMode,
+    focusedSlotIndex
+  })
+}
+
+function mapMade90CodexCode(typeByte: number, code: number, splitMicKey: boolean): string | null {
+  if (Number(typeByte) !== 0x84) return null
+  const c = Number(code)
+  if (c >= 0x00 && c <= 0x05) return `agent_${c}`
+  switch (c) {
+    case 0x06: return 'cmd_1'
+    case 0x07: return 'cmd_2'
+    case 0x08: return 'cmd_3'
+    case 0x09: return 'cmd_4'
+    case 0x0a: return splitMicKey ? 'mic_left' : 'mic_wide'
+    case 0x0b: return splitMicKey ? 'mic_right' : 'mic_wide'
+    case 0x0c: return 'cmd_agy'
+    case 0x10: return 'stick_right'
+    case 0x12: return 'stick_down'
+    case 0x14: return 'stick_left'
+    case 0x16: return 'stick_up'
+    default: return null
+  }
+}
+
+function handleHardwareMessage(msg: any): void {
+  if (!msg || typeof msg !== 'object') return
+  if (msg.type === 'status') {
+    nativeConnected = Boolean(msg.connected)
+    if (msg.device) nativeDevice = msg.device
+    inputMonitoring = msg.inputMonitoring ?? inputMonitoring
+    accessibilityTrusted = Boolean(msg.accessibility)
+    screenLocked = Boolean(msg.screenLocked)
+    if (Number.isFinite(Number(msg.codexPid))) {
+      lastCodexPid = Math.max(0, Number(msg.codexPid))
+    }
+    if (typeof msg.frontmostHost === 'string') {
+      ownerCoord?.handleFrontmostHost(msg.frontmostHost, { codexPid: lastCodexPid })
+    }
+    postState()
+    updateStatusBar()
+    return
+  }
+  if (msg.type === 'frontmost_changed') {
+    if (Number.isFinite(Number(msg.codexPid))) {
+      lastCodexPid = Math.max(0, Number(msg.codexPid))
+    }
+    ownerCoord?.handleFrontmostHost(String(msg.host || ''), { codexPid: lastCodexPid })
+    return
+  }
+  if (msg.type === 'codex_terminated') {
+    lastCodexPid = Number.isFinite(Number(msg.codexPid)) ? Math.max(0, Number(msg.codexPid)) : 0
+    ownerCoord?.handleExternalTerminated('codex')
+    return
+  }
+  if (msg.type === 'device_connected') {
+    nativeConnected = true
+    nativeDevice = msg.device || null
+    inputMonitoring = msg.inputMonitoring ?? inputMonitoring
+    pushLog('SYS', `Connected: ${nativeDevice?.product || 'Codex Micro'}`)
+    log(`Connected: ${nativeDevice?.product || 'Codex Micro'}`)
+    requestDeviceStatus()
+    if (!ownerCoord || ownerCoord.isOwner()) {
+      sendBridgeCommand({ cmd: 'read_made90_keymap' })
+      syncHardwareLeds(true)
+    }
+    postState()
+    updateStatusBar()
+    return
+  }
+  if (msg.type === 'made90_codex_mode') {
+    if (typeof msg.codexMode === 'boolean') codexModeActive = msg.codexMode
+    postState()
+    return
+  }
+  if (msg.type === 'device_disconnected') {
+    nativeConnected = false
+    nativeDevice = null
+    batteryPct = null
+    codexModeActive = null
+    hardwareLayer = null
+    liveKeymapSynced = false
+    pushLog('SYS', 'Disconnected')
+    log('Disconnected')
+    postState()
+    updateStatusBar()
+    return
+  }
+  if (msg.type === 'config_battery') {
+    if (batteryPct === null && Number.isFinite(Number(msg.battery))) batteryPct = Number(msg.battery)
+    return
+  }
+  if (msg.type === 'made90_keymap') {
+    if (typeof msg.codexMode === 'boolean') codexModeActive = msg.codexMode
+    if (Number.isFinite(Number(msg.activeLayer))) hardwareLayer = Number(msg.activeLayer)
+    liveKeymapSynced = true
+    const entries = msg.entries && typeof msg.entries === 'object' ? msg.entries : {}
+    const nextMap = { ...config.made90PhysicalMap, knob: 'dial_press', num_lock: 'mode_switch' }
+    for (const [phys, entry] of Object.entries<any>(entries)) {
+      const logical = mapMade90CodexCode(entry?.typeByte, entry?.code, config.splitMicKey)
+      if (logical) nextMap[phys] = logical
+      else if (entry && Number.isFinite(Number(entry.typeByte))) nextMap[phys] = 'none'
+    }
+    const prevJson = JSON.stringify(config.made90PhysicalMap)
+    const nextJson = JSON.stringify(nextMap)
+    if (prevJson !== nextJson && !noHardware) {
+      try {
+        config = patchConfig({ made90PhysicalMap: nextMap })
+      } catch {}
+    } else {
+      config = { ...config, made90PhysicalMap: nextMap }
+    }
+    postState()
+    return
+  }
+  if (msg.type === 'device_error' || msg.type === 'manager_error') {
+    pushLog('ERR', msg)
+    log(`HID error: ${JSON.stringify(msg).slice(0, 300)}`)
+    return
+  }
+  if (msg.type === 'screen_lock') {
+    screenLocked = Boolean(msg.locked)
+    if (!screenLocked) lastActivityAt = Date.now()
+    syncHardwareLeds(true)
+    return
+  }
+  if (msg.type === 'rpc_rx' && msg.json) {
+    const json = msg.json
+    const isEcho = json.result && json.result.ok === 1 && !json.method
+    if (isEcho) return
+    pushLog('RX', json)
+    const parsed = parseDeviceRpcMessage(json, config.rawKeyAliases, config.splitMicKey)
+    if (!parsed) return
+    if (parsed.kind === 'device_status') {
+      if (parsed.battery !== null && parsed.battery !== undefined) batteryPct = parsed.battery
+      isCharging = Boolean(parsed.isCharging)
+      if (parsed.firmwareVersion) firmwareVersion = parsed.firmwareVersion
+      postState()
+      return
+    }
+    if (parsed.kind === 'dial_rotate') {
+      if (ownerCoord && !ownerCoord.isOwner()) return
+      markActivity()
+      lastKeyEvent = { logicalKey: parsed.logicalKey || null, rawKey: parsed.rawKey, at: Date.now() }
+      const res = executor.executeDialRotate(parsed.delta, config, { focusedSlotIndex })
+      log(`dial ${parsed.delta}: ${JSON.stringify(res)}`)
+      postState()
+      return
+    }
+    if (parsed.kind === 'key_press' || parsed.kind === 'stick_dir') {
+      if (ownerCoord && !ownerCoord.isOwner()) return
+      markActivity()
+      const logicalKey = parsed.logicalKey || null
+      lastKeyEvent = { logicalKey, rawKey: String(parsed.rawKey || ''), at: Date.now() }
+      if (!logicalKey && learnTargetLogical && parsed.rawKey) {
+        const rawKey = String(parsed.rawKey)
+        if (noHardware) {
+          config = mergeConfig({
+            ...config,
+            rawKeyAliases: { ...(config.rawKeyAliases || {}), [rawKey]: learnTargetLogical }
+          })
+        } else {
+          try {
+            config = patchConfig({ rawKeyAliases: { [rawKey]: learnTargetLogical } })
+          } catch {}
+        }
+        log(`learned raw key ${rawKey} -> ${learnTargetLogical}`)
+        learnTargetLogical = null
+      } else if (logicalKey) {
+        const res = executeLogicalKey(logicalKey)
+        log(`key ${parsed.rawKey} -> ${logicalKey}: ${JSON.stringify(res)}`)
+      }
+      postState()
+      return
+    }
+  }
+}
+
+function requestDeviceStatus(): void {
+  if (!nativeConnected || noHardware) return
+  sendRpc({ id: ++rpcSeq, method: 'device.status' })
+}
+
+function resolveNativeBin(): string | null {
+  const here = dirname(fileURLToPath(import.meta.url))
+  const exeName = process.platform === 'win32' ? 'codex-micro-hid.exe' : 'codex-micro-hid'
+  const localBin = join(here, '..', 'native', exeName)
+  return existsSync(localBin) ? localBin : null
+}
+
+function startNativeBridge(): void {
+  if (noHardware || stopped) return
+  const bin = resolveNativeBin()
+  if (!bin) {
+    log('Native HID binary missing: native/codex-micro-hid')
+    return
+  }
+  bridgeLineBuf = ''
+  try {
+    bridgeProc = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] })
+  } catch (e) {
+    log(`Failed to spawn HID bridge: ${(e as Error)?.message || e}`)
+    return
+  }
+  bridgeProc.stdout.on('data', (chunk: Buffer) => {
+    bridgeLineBuf += chunk.toString('utf8')
+    let nl: number
+    while ((nl = bridgeLineBuf.indexOf('\n')) !== -1) {
+      const line = bridgeLineBuf.slice(0, nl).trim()
+      bridgeLineBuf = bridgeLineBuf.slice(nl + 1)
+      if (!line) continue
+      try {
+        handleHardwareMessage(JSON.parse(line))
+      } catch {}
+    }
+  })
+  bridgeProc.stderr.on('data', (chunk: Buffer) => {
+    const s = chunk.toString('utf8').trim()
+    if (s) log(`HID bridge: ${s.slice(0, 300)}`)
+  })
+  bridgeProc.on('exit', (code: number) => {
+    nativeConnected = false
+    bridgeProc = null
+    postState()
+    updateStatusBar()
+    if (stopped) return
+    log(`HID helper exited (${code}), restarting in 2.5s`)
+    clearTimeout(bridgeRestartTimer)
+    bridgeRestartTimer = setTimeout(startNativeBridge, 2500)
+    bridgeRestartTimer.unref?.()
+  })
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  return Promise.race([
+    p,
+    new Promise<null>((resolve) => {
+      setTimeout(() => resolve(null), ms)
+    })
+  ])
+}
+
+async function collectViaHost(workspaces: any[]): Promise<{ entries: AgentEntry[]; error: string }> {
+  let error = ''
+  const perWorkspace = await Promise.all(
+    workspaces.slice(0, 20).map(async (ws) => {
+      try {
+        const r = await withTimeout((api!.host as any).call('agents.list', { workspaceId: ws.id }), 4000)
+        return { ws, agents: Array.isArray((r as any)?.agents) ? (r as any).agents : [], error: '' }
+      } catch (e) {
+        return { ws, agents: [] as any[], error: (e as Error)?.message || String(e) }
+      }
+    })
+  )
+  const entries: AgentEntry[] = []
+  for (const { ws, agents, error: wsError } of perWorkspace) {
+    if (wsError && !error) error = wsError
+    for (const a of agents) {
+      const id = String(a.sessionId || a.terminalId || `${ws.id}:${a.title ?? ''}`)
+      const state = String(a.state || '')
+      const startedAt = Number(a.stateStartedAt || 0)
+      const mapped = phaseForState(state, id, startedAt)
+      entries.push({
+        id,
+        title: String(a.title || a.agent || 'agent'),
+        workspaceName: String(ws.name || ''),
+        workspaceId: String(ws.id),
+        terminalId: a.terminalId ? String(a.terminalId) : null,
+        kind: a.terminalId ? 'terminal' : 'chat',
+        agentName: String(a.agent || ''),
+        state,
+        phase: mapped.phase,
+        unread: mapped.unread,
+        updatedAt: startedAt
+      })
+    }
+  }
+  return { entries, error }
+}
+
+function execFileText(bin: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { timeout: 8000, maxBuffer: 8 * 1024 * 1024 }, (err: any, stdout: any) => {
+      if (err) reject(err)
+      else resolve(String(stdout))
+    })
+  })
+}
+
+// Fallback source: `orca agent list --json` reliably lists chat and terminal
+// agents across workspaces. Used when the host API returns no agents (seen
+// with chat-only setups). Workspace ids are mapped back via workspace paths.
+function orcaCliCandidates(): string[] {
+  const winLocal = process.env.LOCALAPPDATA
+    ? join(process.env.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')
+    : ''
+  const raw = process.platform === 'win32'
+    ? [process.env.ORCA_CLI_COMMAND || '', winLocal, 'orca.exe', 'orca']
+    : [process.env.ORCA_CLI_COMMAND || '', '/Applications/Orca.app/Contents/Resources/bin/orca', 'orca']
+  return raw.filter((v, i, arr) => v && arr.indexOf(v) === i)
+}
+
+async function collectViaCli(workspaces: any[]): Promise<AgentEntry[]> {
+  const wsByPath = new Map<string, any>(workspaces.map((w) => [String(w.path || ''), w]))
+  for (const bin of orcaCliCandidates()) {
+    try {
+      const stdout = await execFileText(bin, ['agent', 'list', '--json'])
+      const parsed = JSON.parse(stdout)
+      const rawAgents = Array.isArray(parsed?.result?.agents) ? parsed.result.agents : parsed?.agents
+      if (!Array.isArray(rawAgents)) continue
+      const entries: AgentEntry[] = []
+      for (const a of rawAgents) {
+        const id = String(a.orcaSessionId || a.sessionId || a.terminalId || `${a.worktreeId ?? ''}:${a.title ?? ''}`)
+        const state = String(a.state || '')
+        const startedAt = Number(a.updatedAt || a.stateStartedAt || 0)
+        const mapped = phaseForState(state, id, startedAt)
+        const worktreeId = String(a.worktreeId || '')
+        const sep = worktreeId.indexOf('::')
+        const wsPath = sep >= 0 ? worktreeId.slice(sep + 2) : ''
+        const ws = wsByPath.get(wsPath)
+        entries.push({
+          id,
+          title: String(a.title || a.agent || 'agent'),
+          workspaceName: String(a.workspace || ws?.name || ''),
+          workspaceId: ws?.id ? String(ws.id) : null,
+          terminalId: a.terminalId ? String(a.terminalId) : null,
+          kind: a.kind === 'terminal' || a.terminalId ? 'terminal' : 'chat',
+          agentName: String(a.agent || ''),
+          state,
+          phase: mapped.phase,
+          unread: mapped.unread,
+          updatedAt: startedAt
+        })
+      }
+      return entries
+    } catch {
+      continue
+    }
+  }
+  return []
+}
+
+function refreshAgents(): Promise<void> {
+  if (!api) return Promise.resolve()
+  // Share one in-flight refresh: event-driven and panel-driven callers that
+  // arrive mid-refresh await the same snapshot instead of returning stale state.
+  if (refreshingPromise) return refreshingPromise
+  refreshingPromise = (async () => {
+    refreshing = true
+    try {
+    let workspaces: any[] = []
+    try {
+      const r = await withTimeout((api.host as any).call('workspace.list', { includeStatus: false }), 4000)
+      workspaces = Array.isArray((r as any)?.workspaces) ? (r as any).workspaces : []
+    } catch (e) {
+      log(`workspace.list failed: ${(e as Error)?.message || e}`)
+    }
+    const hostResult = await collectViaHost(workspaces)
+    let entries = hostResult.entries
+    let source = 'host'
+    if (entries.length === 0 && !noHardware) {
+      const cliEntries = await collectViaCli(workspaces)
+      if (cliEntries.length > 0) {
+        entries = cliEntries
+        source = 'cli'
+      }
+    }
+    const diagSig = `${source}|${workspaces.length}|${entries.length}|${hostResult.error}`
+    if (diagSig !== lastDiagSignature) {
+      lastDiagSignature = diagSig
+      log(
+        `refreshAgents[${source}]: workspaces=${workspaces.length} agents=${entries.length}` +
+          (hostResult.error ? ` agents.list error: ${hostResult.error}` : '')
+      )
+    }
+    currentEntries = entries
+    currentSlots = computeSlots(entries)
+    syncHardwareLeds(false)
+    postState()
+      updateStatusBar()
+    } finally {
+      refreshing = false
+      refreshingPromise = null
+    }
+  })()
+  return refreshingPromise
+}
+
+function scheduleRefresh(): void {
+  clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(() => {
+    void refreshAgents()
+  }, 150)
+  refreshTimer.unref?.()
+}
+
+function testLed(): MicroState {
+  markActivity()
+  if (nativeConnected) {
+    const pal = paletteForPreset(config.ledSaturation)
+    const testColors = [pal.thinking.colorInt, pal.tool.colorInt, pal.done.colorInt, pal.awaiting.colorInt, pal.error.colorInt, pal.idle.colorInt]
+    sendRpc({
+      id: ++rpcSeq,
+      method: 'v.oai.thstatus',
+      params: testColors.map((c: number, id: number) => ({ id, c, b: 1.0, e: 1, s: 0.5, sk: 0, sa: 0 }))
+    })
+    sendRpc({
+      id: ++rpcSeq,
+      method: 'v.oai.rgbcfg',
+      params: {
+        keys: { e: 1, b: 0.9, s: 0.5, m: 1, c: 0xffffff },
+        ambient: { e: 4, b: 1.0, s: 0.65, m: 1, c: config.ledSaturation === 'soft' ? 0x38bdf8 : 0x00e5ff }
+      }
+    })
+    const t: any = setTimeout(() => syncHardwareLeds(true), 3000)
+    t.unref?.()
+    timers.push(t)
+  }
+  return snapshotState()
+}
+
+function applyConfigPatch(patch: MicroConfigPatch): MicroState {
+  if (noHardware) {
+    const keyBindings = { ...(config.keyBindings || {}), ...(patch.keyBindings || {}) }
+    for (const [k, v] of Object.entries(patch.keyBindings || {})) {
+      keyBindings[k] = { ...(keyBindings[k] || {}), ...v }
+    }
+    const made90PhysicalMap = { ...(config.made90PhysicalMap || {}), ...(patch.made90PhysicalMap || {}) }
+    const rawKeyAliases = { ...(config.rawKeyAliases || {}), ...(patch.rawKeyAliases || {}) }
+    config = mergeConfig({ ...config, ...patch, keyBindings, made90PhysicalMap, rawKeyAliases })
+  } else {
+    try {
+      config = patchConfig(patch)
+    } catch (e) {
+      log(`patchConfig failed: ${(e as Error)?.message || e}`)
+    }
+  }
+  // Phases/labels depend on saturation preset; recompute slot styles.
+  currentSlots = computeSlots(currentEntries)
+  syncHardwareLeds(false)
+  return postState(true)
+}
+
+export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  api = orca
+  stopped = false
+  lastCodexPid = 0
+  noHardware = process.env.MICRO_ORCA_NO_HARDWARE === '1'
+  config = noHardware ? defaultConfig() : loadConfig()
+  ownerCoord = createOwnerCoordinator({
+    selfId: 'orca',
+    enabled: !noHardware,
+    onOwnershipChange: (isOwn) => {
+      lastLedSignature = ''
+      if (isOwn) syncHardwareLeds(true)
+      postState(true)
+      updateStatusBar()
+    }
+  })
+  ownerCoord.register()
+
+  try {
+    const focused = await orca.storage.get('focusedSlotIndex')
+    if (typeof focused === 'number' && Number.isFinite(focused)) focusedSlotIndex = Math.max(0, Math.min(5, focused))
+  } catch {}
+  try {
+    const pins = await orca.storage.get('orcaPinnedSlots')
+    if (Array.isArray(pins)) {
+      orcaPinnedSlots = [0, 1, 2, 3, 4, 5].map((i) => (typeof pins[i] === 'string' && pins[i] ? String(pins[i]) : null))
+    }
+  } catch {}
+  try {
+    const acked = await orca.storage.get('ackedAt')
+    if (acked && typeof acked === 'object') {
+      acknowledgedAt = new Map(Object.entries(acked as Record<string, number>).map(([k, v]) => [k, Number(v) || 0]))
+    }
+  } catch {}
+
+  disposables.push(
+    orca.panels.handle('micro.getState', async () => {
+      await refreshAgents()
+      return snapshotState()
+    })
+  )
+  disposables.push(
+    orca.panels.handle('micro.saveConfig', async (input: any) => {
+      return applyConfigPatch((input?.patch || {}) as MicroConfigPatch)
+    })
+  )
+  disposables.push(
+    orca.panels.handle('micro.focusSlot', async (input: any) => {
+      await focusSlotByIndex(Number(input?.index || 0))
+      return snapshotState()
+    })
+  )
+  disposables.push(
+    orca.panels.handle('micro.refresh', async () => {
+      await refreshAgents()
+      requestDeviceStatus()
+      sendBridgeCommand({ cmd: 'read_made90_keymap' })
+      syncHardwareLeds(true)
+      return snapshotState()
+    })
+  )
+  disposables.push(
+    orca.panels.handle('micro.testLed', async () => testLed())
+  )
+  disposables.push(
+    orca.panels.handle('micro.simulateKey', async (input: any) => {
+      const key = String(input?.logicalKey || '')
+      if (key) {
+        const res = executeLogicalKey(key)
+        log(`simulate ${key}: ${JSON.stringify(res)}`)
+      }
+      return snapshotState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('micro.togglePin', async (input: any) => {
+      const index = Math.max(0, Math.min(5, Number(input?.index || 0)))
+      const slot = currentSlots[index]
+      if (slot?.agentId) {
+        if (orcaPinnedSlots[index] === slot.agentId) {
+          orcaPinnedSlots[index] = null
+        } else {
+          orcaPinnedSlots = orcaPinnedSlots.map((id) => (id === slot.agentId ? null : id))
+          orcaPinnedSlots[index] = slot.agentId
+        }
+        try {
+          await orca.storage.set('orcaPinnedSlots', orcaPinnedSlots)
+        } catch {}
+        currentSlots = computeSlots(currentEntries)
+        syncHardwareLeds(true)
+        log(`togglePin A${index + 1} -> ${orcaPinnedSlots[index] ?? 'unpinned'}`)
+      }
+      return postState(true)
+    })
+  )
+  disposables.push(
+    orca.panels.handle('micro.setSlotPin', async (input: any) => {
+      const index = Math.max(0, Math.min(5, Number(input?.index || 0)))
+      const agentId = typeof input?.agentId === 'string' && input.agentId.trim() ? input.agentId.trim() : null
+      if (agentId) {
+        orcaPinnedSlots = orcaPinnedSlots.map((id) => (id === agentId ? null : id))
+      }
+      orcaPinnedSlots[index] = agentId
+      try {
+        await orca.storage.set('orcaPinnedSlots', orcaPinnedSlots)
+      } catch {}
+      currentSlots = computeSlots(currentEntries)
+      syncHardwareLeds(false)
+      log(`setSlotPin A${index + 1} -> ${agentId ?? 'unpinned'}`)
+      return postState(true)
+    })
+  )
+  disposables.push(
+    orca.panels.handle('micro.learnRaw', async (input: any) => {
+      learnTargetLogical = String(input?.logicalKey || '') || null
+      log(`learnRaw armed for ${learnTargetLogical}`)
+      return snapshotState()
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('micro.resetLayout', async () => {
+      const resetPatch = {
+        keyBindings: JSON.parse(JSON.stringify(DEFAULT_KEY_BINDINGS)),
+        made90PhysicalMap: JSON.parse(JSON.stringify(DEFAULT_MADE90_MAP)),
+        rawKeyAliases: {}
+      }
+      if (noHardware) {
+        config = mergeConfig({ ...config, ...resetPatch })
+      } else {
+        try {
+          config = patchConfig(resetPatch, { replaceMaps: true })
+        } catch (e) {
+          log(`patchConfig failed: ${(e as Error)?.message || e}`)
+        }
+      }
+      syncHardwareLeds(true)
+      return postState(true)
+    })
+  )
+  disposables.push(
+    orca.panels.handle('micro.openPrivacy', async () => {
+      if (process.platform === 'darwin') {
+        try {
+          execFile('/usr/bin/open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent'], () => {})
+        } catch {}
+      }
+      return { ok: true }
+    })
+  )
+  disposables.push(
+    orca.panels.handle('micro.focusAgentId', async (input: any) => {
+      const index = currentSlots.findIndex((s) => s.agentId === String(input?.agentId || ''))
+      if (index >= 0) void focusSlotByIndex(index)
+      return snapshotState()
+    })
+  )
+
+  disposables.push(
+    orca.commands.register('micro.openPanel', async () => {
+      void refreshAgents()
+      for (const bin of orcaCliCandidates()) {
+        try {
+          await execFileText(bin, ['plugin', 'open', 'local.codex-micro-orca', '--panel', 'codex-micro'])
+          return '已打开 Codex Micro 面板'
+        } catch {}
+      }
+      return '请从右侧栏打开 Codex Micro 面板'
+    })
+  )
+  disposables.push(
+    orca.commands.register('micro.refresh', async () => {
+      await refreshAgents()
+      requestDeviceStatus()
+      const awaiting = currentSlots.filter((s) => s.phase === 'awaiting').length
+      return `Codex Micro: ${nativeConnected ? '已连接' : '未连接'}，${awaiting} 个 agent 等待处理`
+    })
+  )
+
+  try {
+    disposables.push(
+      orca.events.on('agent.status.changed', () => {
+        scheduleRefresh()
+      })
+    )
+  } catch {}
+  try {
+    disposables.push(
+      orca.events.on('workspace.changed', () => {
+        scheduleRefresh()
+      })
+    )
+  } catch {}
+
+  await refreshAgents()
+  startNativeBridge()
+
+  const poll: any = setInterval(() => {
+    void refreshAgents()
+  }, 5000)
+  poll.unref?.()
+  timers.push(poll)
+  const ledTick: any = setInterval(() => syncHardwareLeds(false), 10000)
+  ledTick.unref?.()
+  timers.push(ledTick)
+  const statusTick: any = setInterval(() => requestDeviceStatus(), 60000)
+  statusTick.unref?.()
+  timers.push(statusTick)
+
+  updateStatusBar()
+  log(`Codex Micro worker ready (hardware ${noHardware ? 'disabled' : 'enabled'}, ${currentSlots.filter((s) => s.agentId).length} agents)`)
+}
+
+export function deactivate(): void {
+  stopped = true
+  ownerCoord?.unregister()
+  ownerCoord = null
+  for (const t of timers) clearInterval(t)
+  clearTimeout(refreshTimer)
+  clearTimeout(bridgeRestartTimer)
+  for (const d of disposables) {
+    try {
+      d.dispose()
+    } catch {}
+  }
+  disposables.length = 0
+  try {
+    bridgeProc?.stdin?.end()
+    bridgeProc?.kill?.('SIGTERM')
+  } catch {}
+  bridgeProc = null
+  nativeConnected = false
+  api = null
+}

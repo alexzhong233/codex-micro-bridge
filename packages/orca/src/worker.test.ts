@@ -1,0 +1,177 @@
+// Runs src/worker.ts's activate(orca) with the orca object Orca passes, over a mock host.
+// @author zhongzhaorui
+process.env.MICRO_ORCA_NO_HARDWARE = '1'
+
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { spawn } from 'node:child_process'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { DEFAULT_MADE90_MAP, loadConfig, patchConfig, saveConfig } from './config.mjs'
+import { parseShortcutString } from './actions.mjs'
+import { createOwnerCoordinator } from './owner.mjs'
+import * as main from './worker'
+
+const RESULTS = {
+  'workspace.list': {
+    workspaces: [
+      {
+        id: 'ws1',
+        kind: 'worktree',
+        name: 'demo',
+        project: 'demo',
+        projectId: 'proj1',
+        path: '/tmp/demo',
+        branch: 'main',
+        hostId: 'local'
+      }
+    ],
+    truncated: false
+  },
+  'agents.list': {
+    agents: [
+      {
+        terminalId: 'term-1',
+        title: 'Claude 修 bug',
+        agent: 'claude',
+        state: 'blocked',
+        stateStartedAt: 1000,
+        sessionId: 'sess-1'
+      },
+      {
+        terminalId: null,
+        title: 'OpenCode 聊天',
+        agent: 'opencode',
+        state: 'working',
+        stateStartedAt: 2000,
+        sessionId: 'sess-2'
+      }
+    ]
+  }
+}
+
+test('maps Orca agent states to slots and manages config in memory', async () => {
+  const host = mockHost({ results: RESULTS })
+  const worker = await mountWorker(main, { host })
+
+  const state: any = await worker.request('micro.getState')
+  // Most recently active first: the working chat (2000) ahead of the blocked terminal (1000).
+  assert.equal(state.slots[0].agentId, 'sess-2')
+  assert.equal(state.slots[0].phase, 'thinking')
+  assert.equal(state.slots[0].kind, 'chat')
+  assert.equal(state.slots[1].agentId, 'sess-1')
+  assert.equal(state.slots[1].phase, 'awaiting')
+
+  const saved: any = await worker.request('micro.saveConfig', {
+    patch: { dialMode: 'scroll', made90PhysicalMap: { num_1: 'agent_2' } }
+  })
+  assert.equal(saved.config.dialMode, 'scroll')
+  assert.equal(saved.config.made90PhysicalMap.num_1, 'agent_2')
+
+  const reset: any = await worker.request('micro.resetLayout')
+  assert.equal(reset.config.made90PhysicalMap.num_1, DEFAULT_MADE90_MAP.num_1)
+
+  const focused: any = await worker.request('micro.focusSlot', { index: 1 })
+  assert.equal(focused.focusedSlotIndex, 1)
+
+  const pinned: any = await worker.request('micro.setSlotPin', { index: 0, agentId: 'sess-1' })
+  assert.equal(pinned.slots[0].agentId, 'sess-1')
+  assert.equal(pinned.slots[0].pinned, true)
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('patchConfig preserves concurrent disk writes and loadConfig defaults without AGY', () => {
+  const tmp = mkdtempSync('/tmp/micro-orca-cfg-')
+  try {
+    const cfgPath = join(tmp, 'config.json')
+    const initial = loadConfig(cfgPath)
+    assert.equal(initial.keyBindings.cmd_agy.action, 'focus_orca')
+    saveConfig({ brightness: 80, dialMode: 'input_nav' }, cfgPath)
+
+    const external = loadConfig(cfgPath)
+    external.brightness = 45
+    saveConfig(external, cfgPath)
+
+    const patched = patchConfig({ dialMode: 'slot_switch' }, { configPath: cfgPath })
+    assert.equal(patched.brightness, 45)
+    assert.equal(patched.dialMode, 'slot_switch')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('owner coordinator preserves sticky ownership and recovers on dead peer', async () => {
+  const tmp = mkdtempSync('/tmp/micro-orca-owner-')
+  const peer = spawn('node', ['-e', 'setTimeout(() => {}, 10000)'])
+  try {
+    await new Promise((r) => setTimeout(r, 50))
+    const ownerPath = join(tmp, 'owner.json')
+    const coord = createOwnerCoordinator({ selfId: 'orca', enabled: true, ownerPath })
+    coord.register()
+    assert.equal(coord.isOwner(), true)
+
+    const state = JSON.parse(readFileSync(ownerPath, 'utf8'))
+    state.peers.agy = { pid: peer.pid, startedAt: Date.now() }
+    const { writeFileSync } = await import('node:fs')
+    writeFileSync(ownerPath, JSON.stringify(state, null, 2))
+
+    // Sticky across third-party apps
+    assert.equal(coord.handleFrontmostHost(''), true)
+    assert.equal(coord.handleFrontmostHost('agy'), false)
+    assert.equal(coord.handleFrontmostHost(''), false)
+    assert.equal(coord.handoverTo('orca', 'switch_host'), true)
+
+    assert.equal(coord.handoverTo('agy', 'switch_host'), false)
+    peer.kill('SIGKILL')
+    await new Promise((r) => peer.once('exit', r))
+    assert.equal(coord.isOwner(), true)
+    coord.unregister()
+  } finally {
+    try {
+      peer.kill('SIGKILL')
+    } catch {}
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('yields cleanly to ChatGPT/Codex and auto-reclaims on exit', async () => {
+  const tmp = mkdtempSync('/tmp/micro-orca-codex-')
+  const codexProc = spawn('node', ['-e', 'setTimeout(() => {}, 10000)'])
+  try {
+    await new Promise((r) => setTimeout(r, 50))
+    const ownerPath = join(tmp, 'owner.json')
+    const coord = createOwnerCoordinator({ selfId: 'orca', enabled: true, ownerPath })
+    coord.register()
+    assert.equal(coord.isOwner(), true)
+
+    assert.equal(coord.handleFrontmostHost('codex', { codexPid: codexProc.pid }), false)
+    assert.equal(coord.getStatus().hardwareOwner, 'codex')
+    assert.equal(coord.getStatus().codexOnline, true)
+
+    // Third-party window keeps sticky ownership on codex
+    assert.equal(coord.handleFrontmostHost(''), false)
+    assert.equal(coord.getStatus().hardwareOwner, 'codex')
+
+    // Terminating Codex reclaims cleanly
+    codexProc.kill('SIGKILL')
+    await new Promise((r) => codexProc.once('exit', r))
+    assert.equal(coord.handleExternalTerminated('codex'), true)
+    assert.equal(coord.getStatus().hardwareOwner, 'orca')
+    assert.equal(coord.getStatus().codexOnline, false)
+    coord.unregister()
+  } finally {
+    try {
+      codexProc.kill('SIGKILL')
+    } catch {}
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('parses shortcuts for darwin and win32 platforms', () => {
+  assert.deepEqual(parseShortcutString('cmd+n', 'darwin'), { keyCode: 45, flags: ['cmd'] })
+  assert.deepEqual(parseShortcutString('cmd+n', 'win32'), { keyCode: 0x4E, flags: ['ctrl'] })
+  assert.deepEqual(parseShortcutString('enter', 'win32'), { keyCode: 0x0D, flags: [] })
+  assert.deepEqual(parseShortcutString('escape', 'win32'), { keyCode: 0x1B, flags: [] })
+  assert.deepEqual(parseShortcutString('win+h', 'win32'), { keyCode: 0x48, flags: ['win'] })
+})

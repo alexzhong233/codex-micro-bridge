@@ -1,0 +1,88 @@
+name: Release Native Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            platform: darwin
+          - os: windows-latest
+            platform: win32
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Build macOS binaries
+        if: matrix.platform == 'darwin'
+        run: |
+          mkdir -p dist
+          clang -O2 -Wall -fobjc-arc \
+            -framework Foundation -framework AppKit -framework ApplicationServices \
+            -framework CoreFoundation -framework CoreGraphics -framework IOKit \
+            native/hid/macos/codex_micro_hid.m -o dist/codex-micro-hid
+          clang -O2 -Wall native/hook/macos/codex_micro_hook.c -o dist/codex-micro-hook
+          tar -C dist -czf dist/codex-micro-bridge-darwin.tar.gz codex-micro-hid codex-micro-hook
+
+      - name: Build Windows binaries
+        if: matrix.platform == 'win32'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Push-Location native/hid/win
+          go build -trimpath -ldflags="-s -w" -o ../../../dist/codex-micro-hid.exe .
+          Pop-Location
+          Push-Location native/hook/win
+          go build -trimpath -ldflags="-s -w" -o ../../../dist/codex-micro-hook.exe .
+          Pop-Location
+          Compress-Archive -Path dist/codex-micro-hid.exe,dist/codex-micro-hook.exe -DestinationPath dist/codex-micro-bridge-win32-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum codex-micro-bridge-* > SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" artifacts/* --title "$TAG" --generate-notes --repo "${{ github.repository }}"
+          fi

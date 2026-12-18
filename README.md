@@ -1,0 +1,66 @@
+# Codex Micro Bridge
+
+> 作者：zhongzhaorui
+
+将 **Work Louder Codex Micro** 与 **MelGeek MADE90（Codex 模式）** 接入 **Antigravity** 与 **Orca** 的统一硬件联动插件仓库：提供实时 6 槽位 Agent 状态灯效、可视化键位映射、自定义动作触发，以及双端 Sticky Owner 宿主协调。
+
+## 仓库结构
+
+```text
+codex-micro-bridge/
+├── native/                     # 原生桥与 Hook 源码（Antigravity 与 Orca 共用 HID 桥）
+│   ├── hid/macos/              # macOS IOHID + CGEvent + NSWorkspace 原生桥 (Objective-C)
+│   ├── hid/win/                # Windows hid.dll + SendInput 原生桥 (Go)
+│   ├── hook/macos/             # Antigravity hook UNIX socket 客户端 (C)
+│   └── hook/win/               # Antigravity hook loopback TCP 客户端 (Go)
+├── packages/
+│   ├── agy/                    # Antigravity 插件 (codex-micro-agy)
+│   └── orca/                   # Orca 插件 (codex-micro-orca)
+├── scripts/
+│   ├── build-native.sh         # 编译原生二进制（Go 构建开启 -trimpath -ldflags="-s -w"）
+│   ├── install-agy.sh          # 编译并安装 Antigravity 插件到 ~/.gemini/config/plugins/codex-micro-agy
+│   └── install-orca.sh         # 编译并校验 Orca 插件 packages/orca
+└── .github/workflows/release.yml
+```
+
+## 快速构建与安装
+
+> 仓库默认通过 `.gitignore` 排除预编译二进制产物；Windows Go 交叉编译使用 `-trimpath -ldflags="-s -w"`，不携带宿主机本地路径。
+
+### 1. 构建全部原生产物
+
+```sh
+sh scripts/build-native.sh
+```
+
+会生成：
+- `packages/agy/native/`：`codex-micro-hid`、`codex-micro-hid.exe`、`codex-micro-hook`、`codex-micro-hook.exe`
+- `packages/orca/native/`：`codex-micro-hid`、`codex-micro-hid.exe`
+
+### 2. 安装到 Antigravity
+
+```sh
+sh scripts/install-agy.sh
+```
+
+### 3. 校验 / 加载 Orca 插件
+
+```sh
+sh scripts/install-orca.sh
+# 开发模式加载：
+orca plugin dev load ./packages/orca --approve
+```
+
+## 测试
+
+```sh
+# Go 协议单元测试
+go -C native/hid/win test ./...
+
+# Orca 插件单元测试与面板检查
+orca plugin test ./packages/orca
+```
+
+## 双端共存说明
+
+同时启用 Antigravity 端与 Orca 端插件时，两端通过 `~/.config/codex-micro/owner.json` 自动协调 Sticky Owner 归属：切换前台 IDE 窗口或触发宿主交接动作时，自动平滑交接按键事件与 6 槽位 LED 状态。
