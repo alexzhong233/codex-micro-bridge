@@ -383,6 +383,7 @@ test('owner coordinator: registers peers, hands over, watches disk, and unregist
   assert.equal(disk.peers.agy.pid, process.pid);
   assert.equal(disk.peers.orca.pid, process.pid);
 
+  await new Promise((resolve) => setTimeout(resolve, 60));
   disk = { ...disk, owner: 'orca', reason: 'external', updatedAt: Date.now() };
   writeFileSync(ownerPath, JSON.stringify(disk, null, 2));
   assert.equal(await waitFor(() => agyChanges.includes(false) && orcaChanges.includes(true)), true);

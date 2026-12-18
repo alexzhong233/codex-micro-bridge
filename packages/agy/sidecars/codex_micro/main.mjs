@@ -41,6 +41,56 @@ const NATIVE_BIN = join(
 );
 const IS_STANDALONE = process.argv.includes('--standalone');
 
+const PLUGIN_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(join(PLUGIN_ROOT, 'plugin.json'), 'utf8')).version || '0.2.0';
+  } catch {
+    return '0.2.0';
+  }
+})();
+const GITHUB_REPO = 'alexzhong233/codex-micro-bridge';
+
+function compareSemver(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
+async function checkGithubUpdate() {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': `codex-micro-bridge/${PLUGIN_VERSION}`,
+      },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (res.status === 404) {
+      return { ok: true, currentVersion: PLUGIN_VERSION, latestVersion: PLUGIN_VERSION, hasUpdate: false, releaseUrl: `https://github.com/${GITHUB_REPO}/releases` };
+    }
+    if (!res.ok) {
+      return { ok: false, currentVersion: PLUGIN_VERSION, error: `HTTP ${res.status}` };
+    }
+    const data = await res.json();
+    const latestVersion = String(data?.tag_name || data?.name || '').replace(/^v/i, '') || PLUGIN_VERSION;
+    const releaseUrl = typeof data?.html_url === 'string' && data.html_url
+      ? data.html_url
+      : `https://github.com/${GITHUB_REPO}/releases`;
+    return {
+      ok: true,
+      currentVersion: PLUGIN_VERSION,
+      latestVersion,
+      hasUpdate: compareSemver(latestVersion, PLUGIN_VERSION) > 0,
+      releaseUrl,
+    };
+  } catch (err) {
+    return { ok: false, currentVersion: PLUGIN_VERSION, error: err?.message || '检查失败' };
+  }
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -702,6 +752,7 @@ function snapshotState() {
   const ambientTarget = pickAmbientTargetSlot(slots, focusedSlotIndex, config.ambientSyncMode);
   const ownerStatus = ownerCoord.getStatus();
   return {
+    pluginVersion: PLUGIN_VERSION,
     connected: nativeConnected,
     device: nativeDevice,
     effectiveLayoutView: getEffectiveLayoutView(),
@@ -767,6 +818,7 @@ function registerRoutes(registerPage, registerApi) {
   registerApi('/styles.css', () => staticResponse('styles.css'), 'GET');
   registerApi('/app.js', () => staticResponse('app.js'), 'GET');
   registerApi('/api/state', () => snapshotState(), 'GET');
+  registerApi('/api/update/check', () => checkGithubUpdate(), 'GET');
 
   registerApi('/api/config', (data) => {
     const patch = {};
