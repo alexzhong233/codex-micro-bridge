@@ -9,13 +9,15 @@
 // Set MICRO_ORCA_NO_HARDWARE=1 to skip spawning the HID bridge and touching
 // on-disk config/owner files (used by `orca plugin check` / `orca plugin test`).
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ActionExecutor, parseShortcutString } from './actions.mjs'
 import {
   ACTION_CATALOG,
+  DATA_DIR,
   DEFAULT_KEY_BINDINGS,
   DEFAULT_MADE90_MAP,
   defaultConfig,
@@ -35,6 +37,66 @@ import {
 } from './device-protocol.mjs'
 import type { MicroConfigPatch, MicroSlot, MicroState } from './protocol'
 import './protocol'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = dirname(__filename)
+const PLUGIN_ROOT = dirname(__dirname)
+const PLUGIN_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(join(PLUGIN_ROOT, 'orca-plugin.json'), 'utf8')).version || '0.2.1'
+  } catch {
+    return '0.2.1'
+  }
+})()
+const GITHUB_REPO = 'alexzhong233/codex-micro-bridge'
+
+function compareSemver(a: string, b: string): number {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0)
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0)
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0)
+  }
+  return 0
+}
+
+async function checkGithubUpdate() {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': `codex-micro-bridge/${PLUGIN_VERSION}`
+      },
+      signal: AbortSignal.timeout(6000)
+    })
+    if (res.status === 404) {
+      return {
+        ok: true,
+        currentVersion: PLUGIN_VERSION,
+        latestVersion: PLUGIN_VERSION,
+        hasUpdate: false,
+        releaseUrl: `https://github.com/${GITHUB_REPO}/releases`
+      }
+    }
+    if (!res.ok) {
+      return { ok: false, currentVersion: PLUGIN_VERSION, error: `HTTP ${res.status}` }
+    }
+    const data: any = await res.json()
+    const latestVersion = String(data?.tag_name || data?.name || '').replace(/^v/i, '') || PLUGIN_VERSION
+    const releaseUrl =
+      typeof data?.html_url === 'string' && data.html_url
+        ? data.html_url
+        : `https://github.com/${GITHUB_REPO}/releases`
+    return {
+      ok: true,
+      currentVersion: PLUGIN_VERSION,
+      latestVersion,
+      hasUpdate: compareSemver(latestVersion, PLUGIN_VERSION) > 0,
+      releaseUrl
+    }
+  } catch (err: any) {
+    return { ok: false, currentVersion: PLUGIN_VERSION, error: err?.message || '检查失败' }
+  }
+}
 
 type AnyFn = (...args: any[]) => any
 
@@ -219,6 +281,7 @@ function computeSlots(entries: AgentEntry[]): MicroSlot[] {
 function snapshotState(): MicroState {
   const ambientTarget = pickAmbientTargetSlot(currentSlots, focusedSlotIndex, config.ambientSyncMode)
   return {
+    pluginVersion: PLUGIN_VERSION,
     connected: nativeConnected,
     deviceKind: typeof nativeDevice?.deviceKind === 'string' ? nativeDevice.deviceKind : null,
     deviceProduct: typeof nativeDevice?.product === 'string' ? nativeDevice.product : null,
@@ -754,17 +817,166 @@ function requestDeviceStatus(): void {
 }
 
 function resolveNativeBin(): string | null {
-  const here = dirname(fileURLToPath(import.meta.url))
   const exeName = process.platform === 'win32' ? 'codex-micro-hid.exe' : 'codex-micro-hid'
-  const localBin = join(here, '..', 'native', exeName)
-  return existsSync(localBin) ? localBin : null
+  const localBin = join(PLUGIN_ROOT, 'native', exeName)
+  if (existsSync(localBin)) return localBin
+  const cachedBin = join(DATA_DIR, 'native', PLUGIN_VERSION, exeName)
+  return existsSync(cachedBin) ? cachedBin : null
+}
+
+let nativeDownloadPromise: Promise<string | null> | null = null
+
+function parseSha256ForAsset(sumsText: string, assetName: string): string | null {
+  for (const rawLine of sumsText.split(/\r?\n/)) {
+    const m = rawLine.trim().match(/^([a-f0-9]{64})\s+\*?(.+)$/i)
+    if (m && m[2].trim() === assetName) return m[1].toLowerCase()
+  }
+  return null
+}
+
+function execFileAsync(cmd: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: 30000 }, (err: any) => {
+      if (err) reject(err)
+      else resolve()
+    })
+  })
+}
+
+async function downloadNativeBinForPlatform(): Promise<string | null> {
+  const isWin = process.platform === 'win32'
+  const isMac = process.platform === 'darwin'
+  if (!isWin && !isMac) {
+    log(`Unsupported platform for native HID bridge: ${process.platform}`)
+    return null
+  }
+  const exeName = isWin ? 'codex-micro-hid.exe' : 'codex-micro-hid'
+  const archiveName = isWin ? 'codex-micro-bridge-win32-x64.zip' : 'codex-micro-bridge-darwin.tar.gz'
+  const destDir = join(DATA_DIR, 'native', PLUGIN_VERSION)
+  const destBin = join(destDir, exeName)
+  if (existsSync(destBin)) return destBin
+
+  const baseUrls = [
+    `https://github.com/${GITHUB_REPO}/releases/download/v${PLUGIN_VERSION}`,
+    `https://github.com/${GITHUB_REPO}/releases/latest/download`
+  ]
+
+  let archiveBuf: any = null
+  let sumsText = ''
+  let lastErr = ''
+
+  for (const baseUrl of baseUrls) {
+    try {
+      log(`Downloading native HID bridge (${archiveName}) from ${baseUrl}...`)
+      const [archRes, sumsRes] = await Promise.all([
+        fetch(`${baseUrl}/${archiveName}`, {
+          headers: { 'User-Agent': `codex-micro-bridge/${PLUGIN_VERSION}` },
+          signal: AbortSignal.timeout(30000)
+        }),
+        fetch(`${baseUrl}/SHA256SUMS.txt`, {
+          headers: { 'User-Agent': `codex-micro-bridge/${PLUGIN_VERSION}` },
+          signal: AbortSignal.timeout(15000)
+        })
+      ])
+      if (archRes.status === 404 || sumsRes.status === 404) {
+        lastErr = `HTTP ${archRes.status}/${sumsRes.status}`
+        continue
+      }
+      if (!archRes.ok || !sumsRes.ok) {
+        lastErr = `HTTP ${archRes.status}/${sumsRes.status}`
+        break
+      }
+      archiveBuf = Buffer.from(await archRes.arrayBuffer())
+      sumsText = await sumsRes.text()
+      break
+    } catch (err: any) {
+      lastErr = err?.message || String(err)
+    }
+  }
+
+  if (!archiveBuf || !sumsText) {
+    log(`Failed to download native HID bridge: ${lastErr || 'unknown error'}`)
+    return null
+  }
+
+  const expectedHash = parseSha256ForAsset(sumsText, archiveName)
+  if (!expectedHash) {
+    log(`SHA256SUMS.txt missing entry for ${archiveName}`)
+    return null
+  }
+  const actualHash = createHash('sha256').update(archiveBuf).digest('hex').toLowerCase()
+  if (actualHash !== expectedHash) {
+    log(`SHA256 mismatch for ${archiveName}: expected ${expectedHash}, got ${actualHash}`)
+    return null
+  }
+
+  const tmpDir = join(DATA_DIR, 'native', `.tmp-${process.pid}-${Date.now()}`)
+  try {
+    mkdirSync(tmpDir, { recursive: true })
+    const archivePath = join(tmpDir, archiveName)
+    const extractDir = join(tmpDir, 'out')
+    mkdirSync(extractDir, { recursive: true })
+    writeFileSync(archivePath, archiveBuf)
+
+    if (isWin) {
+      const psArch = archivePath.replace(/'/g, "''")
+      const psOut = extractDir.replace(/'/g, "''")
+      await execFileAsync('powershell', [
+        '-NoProfile',
+        '-Command',
+        `Expand-Archive -LiteralPath '${psArch}' -DestinationPath '${psOut}' -Force`
+      ])
+    } else {
+      await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir, exeName])
+    }
+
+    const extractedBin = join(extractDir, exeName)
+    if (!existsSync(extractedBin)) {
+      log(`Archive ${archiveName} did not contain ${exeName}`)
+      return null
+    }
+    if (!isWin) chmodSync(extractedBin, 0o755)
+    mkdirSync(destDir, { recursive: true })
+    renameSync(extractedBin, destBin)
+    log(`Native HID bridge verified (SHA256) and cached at ${destBin}`)
+    return destBin
+  } catch (err: any) {
+    log(`Failed to extract native HID bridge: ${err?.message || err}`)
+    return null
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true })
+    } catch {}
+  }
+}
+
+function ensureNativeBinAsync(): void {
+  if (noHardware || stopped || nativeDownloadPromise) return
+  nativeDownloadPromise = downloadNativeBinForPlatform()
+    .then((bin) => {
+      nativeDownloadPromise = null
+      if (stopped) return null
+      if (bin) {
+        startNativeBridge()
+      } else {
+        clearTimeout(bridgeRestartTimer)
+        bridgeRestartTimer = setTimeout(startNativeBridge, 30000)
+        bridgeRestartTimer.unref?.()
+      }
+      return bin
+    })
+    .catch(() => {
+      nativeDownloadPromise = null
+      return null
+    })
 }
 
 function startNativeBridge(): void {
   if (noHardware || stopped) return
   const bin = resolveNativeBin()
   if (!bin) {
-    log('Native HID binary missing: native/codex-micro-hid')
+    log('Native HID binary not bundled; fetching from GitHub Release...')
+    ensureNativeBinAsync()
     return
   }
   bridgeLineBuf = ''
@@ -1071,6 +1283,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
   disposables.push(
     orca.panels.handle('micro.refresh', async () => {
+      if (!bridgeProc && !noHardware) startNativeBridge()
       await refreshAgents()
       requestDeviceStatus()
       sendBridgeCommand({ cmd: 'read_made90_keymap' })
@@ -1156,6 +1369,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       syncHardwareLeds(true)
       return postState(true)
+    })
+  )
+  disposables.push(
+    orca.panels.handle('micro.checkUpdate', async () => {
+      return checkGithubUpdate()
     })
   )
   disposables.push(

@@ -229,6 +229,9 @@
     }
     $('split-mic-toggle').checked = Boolean(cfg.splitMicKey);
     $('single-focus-toggle').checked = Boolean(cfg.singlePressFocus);
+    if (appState?.pluginVersion && $('plugin-version-tag')) {
+      $('plugin-version-tag').textContent = `v${appState.pluginVersion}`;
+    }
     const ambientOn = Boolean(cfg.ambientSync);
     const ambientMode = cfg.ambientSyncMode || 'smart_all';
     const isMade90View = (appState?.effectiveLayoutView || 'made90') === 'made90';
@@ -859,6 +862,35 @@
 
   $('view-made90').addEventListener('click', () => updateConfig({ layoutView: 'made90' }));
   $('view-codex').addEventListener('click', () => updateConfig({ layoutView: 'codex_micro' }));
+  $('btn-check-update')?.addEventListener('click', async () => {
+    const btn = $('btn-check-update');
+    const hint = $('update-status-hint');
+    const link = $('update-release-link');
+    if (btn) btn.disabled = true;
+    if (hint) hint.textContent = '正在检查更新…';
+    if (link) link.hidden = true;
+    try {
+      const res = await callWorker('micro.checkUpdate');
+      if (res?.ok) {
+        if (res.hasUpdate) {
+          if (hint) hint.textContent = `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`;
+          if (link && res.releaseUrl) {
+            link.href = res.releaseUrl;
+            link.hidden = false;
+          }
+        } else {
+          if (hint) hint.textContent = `已是最新版本（v${res.currentVersion}）`;
+        }
+      } else {
+        if (hint) hint.textContent = `检查失败：${res?.error || '网络异常'}`;
+      }
+    } catch (err) {
+      if (hint) hint.textContent = `检查失败：${err?.message || '网络异常'}`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
   $('btn-reset').addEventListener('click', async () => {
     try {
       syncListen = null;

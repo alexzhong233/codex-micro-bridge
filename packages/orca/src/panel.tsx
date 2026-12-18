@@ -32,6 +32,37 @@ const brightnessDraft = atom<number | null>(null)
 const liveKeyAtom = atom<{ logicalKey: string | null; rawKey: string; at: number } | null>(null)
 const selectedLogicalAtom = atom('selLogical', 'cmd_2', { persist: 'memory' })
 const selectedPhysAtom = atom('selPhys', 'num_mul', { persist: 'memory' })
+const updateCheckAtom = atom<{ checking: boolean; text: string; releaseUrl: string }>(
+  'updateCheck',
+  { checking: false, text: '', releaseUrl: '' },
+  { persist: 'memory' }
+)
+
+async function checkForUpdate(): Promise<void> {
+  set(updateCheckAtom, { checking: true, text: '正在检查更新…', releaseUrl: '' })
+  try {
+    const res: any = await plugin.request('micro.checkUpdate', {})
+    if (res?.ok) {
+      if (res.hasUpdate) {
+        set(updateCheckAtom, {
+          checking: false,
+          text: `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`,
+          releaseUrl: res.releaseUrl || ''
+        })
+      } else {
+        set(updateCheckAtom, {
+          checking: false,
+          text: `已是最新版本（v${res.currentVersion}）`,
+          releaseUrl: ''
+        })
+      }
+    } else {
+      set(updateCheckAtom, { checking: false, text: `检查失败：${res?.error || '网络异常'}`, releaseUrl: '' })
+    }
+  } catch (err: any) {
+    set(updateCheckAtom, { checking: false, text: `检查失败：${err?.message || '网络异常'}`, releaseUrl: '' })
+  }
+}
 
 let liveClearTimer: ReturnType<typeof setTimeout> | null = null
 let brightnessDebounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -977,6 +1008,28 @@ export default function Panel() {
                 前往授权
               </Button>
             </Row>
+
+            <Separator />
+
+            {(() => {
+              const upd = read(updateCheckAtom)
+              return (
+                <Stack gap="xs">
+                  <Row justify="between" align="center">
+                    <Text size="sm">插件版本：v{state.pluginVersion || '0.2.1'}</Text>
+                    <Button size="sm" variant="outline" disabled={upd.checking} onPress={checkForUpdate}>
+                      {upd.checking ? '检查中…' : '检查更新'}
+                    </Button>
+                  </Row>
+                  {upd.text ? (
+                    <Text muted size="xs">
+                      {upd.text}
+                      {upd.releaseUrl ? ` · ${upd.releaseUrl}` : ''}
+                    </Text>
+                  ) : null}
+                </Stack>
+              )
+            })()}
           </Stack>
         </Tab>
       </Tabs>

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "codex-micro-orca",
   "name": "Codex Micro",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Codex Micro / MelGeek MADE90 (Codex Mode) hardware bridge for Orca agents: live 6-slot agent status LEDs and customizable hardware actions.",
   "engines": {
     "orca": ">=1.4.248"

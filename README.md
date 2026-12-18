@@ -50,8 +50,14 @@ sh scripts/install-agy.sh
 ### 3. 校验 / 加载 Orca 插件
 
 ```sh
+# 方式 A：直接从 GitHub 远程一键安装（首次运行会自动从对应 Release 下载并 SHA-256 校验原生桥）
+orca plugin install alexzhong233/codex-micro-bridge
+# 按提示带 --approve <fingerprint> 确认安装
+
+# 方式 B：本地源码构建并安装
 sh scripts/install-orca.sh
-# 开发模式加载：
+orca plugin install ./packages/orca
+# 或开发模式加载：
 orca plugin dev load ./packages/orca --approve
 ```
 

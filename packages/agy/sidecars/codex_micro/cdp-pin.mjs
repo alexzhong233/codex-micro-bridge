@@ -325,7 +325,7 @@ export function createTopBarPin({
   title = 'Codex Micro',
   port,
   token,
-  version = '0.2.0',
+  version = '0.2.1',
 }) {
   let timer = null;
   let running = false;

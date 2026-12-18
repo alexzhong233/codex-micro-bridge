@@ -43,9 +43,9 @@ const IS_STANDALONE = process.argv.includes('--standalone');
 
 const PLUGIN_VERSION = (() => {
   try {
-    return JSON.parse(readFileSync(join(PLUGIN_ROOT, 'plugin.json'), 'utf8')).version || '0.2.0';
+    return JSON.parse(readFileSync(join(PLUGIN_ROOT, 'plugin.json'), 'utf8')).version || '0.2.1';
   } catch {
-    return '0.2.0';
+    return '0.2.1';
   }
 })();
 const GITHUB_REPO = 'alexzhong233/codex-micro-bridge';

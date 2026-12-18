@@ -59,8 +59,19 @@ export interface MicroSlot {
   pinned: boolean
 }
 
+export interface MicroUpdateCheckResult {
+  ok: boolean
+  currentVersion: string
+  latestVersion?: string
+  hasUpdate?: boolean
+  releaseUrl?: string
+  publishedAt?: string
+  error?: string
+}
+
 export interface MicroState {
   connected: boolean
+  pluginVersion?: string
   deviceKind: string | null
   deviceProduct: string | null
   batteryPct: number | null
@@ -121,6 +132,7 @@ declare module 'orca' {
     'micro.resetLayout': { output: MicroState }
     'micro.openPrivacy': { output: { ok: boolean } }
     'micro.focusAgentId': { input: { agentId: string }; output: MicroState }
+    'micro.checkUpdate': { output: MicroUpdateCheckResult }
   }
   interface PluginPanelEvents {
     'micro.stateChanged': { state: MicroState }

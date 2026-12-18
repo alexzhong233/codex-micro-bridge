@@ -112,6 +112,7 @@ test('shows interactive MADE90 keyboard, inspects A1 slot, and focuses via worke
       'micro.learnRaw': () => makeState('Claude 修 bug'),
       'micro.resetLayout': () => makeState('Claude 修 bug'),
       'micro.openPrivacy': () => ({ ok: true }),
+      'micro.checkUpdate': () => ({ ok: true, currentVersion: '0.2.1', latestVersion: '0.2.1', hasUpdate: false }),
       'micro.saveConfig': () => makeState('Claude 修 bug')
     }
   })
